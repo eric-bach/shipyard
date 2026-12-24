@@ -75,6 +75,18 @@ def init_db():
             """
         )
 
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS stage_comments (
+                issue_key TEXT NOT NULL,
+                stage_key TEXT NOT NULL,
+                comment_id TEXT NOT NULL,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (issue_key, stage_key)
+            )
+            """
+        )
+
 
 def is_already_handled(issue_key: str, status: str) -> bool:
     with db_lock, sqlite3.connect(DB_PATH) as conn:
@@ -183,23 +195,65 @@ def transition_issue(issue_key: str, target_status: str) -> bool:
 
     log.error("No transition found for %s -> %s", issue_key, target_status)
     return False
-    
 
-def create_subtask(parent_key: str, project_key: str, summary: str, description: str) -> str:
+
+def build_phase_adf(phase: dict) -> dict:
+    content = [
+        {"type": "heading", "attrs": {"level": 3}, "content": [{"type": "text", "text": "User Story"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": phase.get("user_story", "")}]},
+    ]
+
+    ac_items = phase.get("acceptance_criteria", [])
+    if ac_items:
+        content.append(
+            {"type": "heading", "attrs": {"level": 3}, "content": [{"type": "text", "text": "Acceptance Criteria"}]}
+        )
+        content.append(
+            {
+                "type": "bulletList",
+                "content": [
+                    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": ac}]}]}
+                    for ac in ac_items
+                ],
+            }
+        )
+
+    tasks = phase.get("tasks", [])
+    if tasks:
+        content.append(
+            {"type": "heading", "attrs": {"level": 3}, "content": [{"type": "text", "text": "Tasks"}]}
+        )
+        content.append(
+            {
+                "type": "orderedList",
+                "content": [
+                    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": t}]}]}
+                    for t in tasks
+                ],
+            }
+        )
+
+    return {"type": "doc", "version": 1, "content": content}
+
+
+def create_subtask(parent_key: str, project_key: str, summary: str, description: str | dict) -> str:
     url = f"{JIRA_BASE_URL}/rest/api/3/issue"
+    adf_doc = (
+        description
+        if isinstance(description, dict)
+        else {
+            "type": "doc",
+            "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": description}]}],
+        }
+    )
     payload = {
         "fields": {
             "project": {"key": project_key},
             "parent": {"key": parent_key},
             "issuetype": {"name": "Phase"},
             "summary": summary,
-            "description": {
-                "type": "doc",
-                "version": 1,
-                "content": [
-                    {"type": "paragraph", "content": [{"type": "text", "text": description}]}
-                ],
-            },
+            "description": adf_doc,
         }
     }
     resp = requests.post(url, auth=JIRA_AUTH, json=payload, timeout=15)
@@ -321,6 +375,8 @@ def sync_env_files(repo_path: Path, wt_path: Path):
 
 def checkout_phase_branch(wt_path: Path, feature_key: str, phase_id: int, branch: str, base_branch: str):
     feature_branch = f"factory/{feature_key.lower()}"
+    subprocess.run(["git", "fetch", "origin"], cwd=wt_path, check=True)
+
     exists = subprocess.run(
         ["git", "show-ref", "--verify", f"refs/heads/{branch}"],
         cwd=wt_path,
@@ -329,18 +385,32 @@ def checkout_phase_branch(wt_path: Path, feature_key: str, phase_id: int, branch
 
     if exists:
         subprocess.run(["git", "checkout", branch], cwd=wt_path, check=True)
+        remote_exists = subprocess.run(
+            ["git", "show-ref", "--verify", f"refs/remotes/origin/{branch}"],
+            cwd=wt_path,
+            capture_output=True,
+        ).returncode == 0
+        if remote_exists:
+            subprocess.run(["git", "merge", "--ff-only", f"origin/{branch}"], cwd=wt_path, check=True)
         return
 
     # Before cutting Phase 1, rebase the feature branch (spec/plan docs only) onto latest origin/main
     if phase_id == 1:
-        subprocess.run(["git", "fetch", "origin"], cwd=wt_path, check=True)
         subprocess.run(["git", "checkout", feature_branch], cwd=wt_path, check=True)
         rebase = subprocess.run(["git", "rebase", "origin/main"], cwd=wt_path, capture_output=True, text=True)
         if rebase.returncode != 0:
             subprocess.run(["git", "rebase", "--abort"], cwd=wt_path, check=False)
             raise RuntimeError(f"Failed to rebase {feature_branch} onto origin/main:\n{rebase.stderr}")
+        start_point = feature_branch
+    else:
+        # Prefer origin/<base_branch> so manual commits pushed to the previous phase PR are included
+        remote_base = subprocess.run(
+            ["git", "show-ref", "--verify", f"refs/remotes/origin/{base_branch}"],
+            cwd=wt_path,
+            capture_output=True,
+        ).returncode == 0
+        start_point = f"origin/{base_branch}" if remote_base else base_branch
 
-    start_point = feature_branch if phase_id == 1 else base_branch
     subprocess.run(["git", "checkout", "-b", branch, start_point], cwd=wt_path, check=True)
 
 
@@ -378,18 +448,11 @@ def seed_phases_from_stack(issue_key: str, project_key: str, wt_path: Path) -> l
 
     stack = json.loads(stack_file.read_text(encoding="utf-8"))
     for p in stack.get("phases", []):
-        ac_lines = "\n".join(f"- {ac}" for ac in p.get("acceptance_criteria", []))
-        task_lines = "\n".join(f"{i}. {t}" for i, t in enumerate(p.get("tasks", []), 1))
-        description = (
-            f"User Story:\n{p['user_story']}\n\n"
-            f"Acceptance Criteria:\n{ac_lines}\n\n"
-            f"Tasks:\n{task_lines}"
-        )
         subtask_key = create_subtask(
             parent_key=issue_key,
             project_key=project_key,
             summary=f"Phase {p['id']}: {p['title']}",
-            description=description,
+            description=build_phase_adf(p),
         )
         insert_phase(
             issue_key=issue_key,

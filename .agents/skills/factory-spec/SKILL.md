@@ -25,14 +25,15 @@ You are running inside an automated, headless software factory. You are NOT in a
    - Inspect the repository layout, existing patterns, and relevant files.
 
 2. **Write the spec:**
-   - Create or update `<FEATURE_DIR>/spec.md` with the following sections:
+   - Create or update `<FEATURE_DIR>/spec.md` starting with `# Spec` (omit the issue key and title) followed by:
      - `## Open Questions & Assumptions` (omit only if zero ambiguities exist)
      - `## Goal & Scope` (what is in scope and explicitly out of scope)
      - `## Technical Design` (affected files, data/API shapes, edge cases)
      - `## Acceptance Criteria` (concrete, testable checklist)
 
 3. **Publish for review:**
-   - Use the `mcp-atlassian` Jira comment tool to post the full spec as a comment on `<ISSUE_KEY>` so it is immediately readable from Jira/Slack.
+   - Check the existing comments on `<ISSUE_KEY>` (already fetched in Step 1) for a comment starting with `# Spec`.
+   - If found and an edit-comment tool is available in `mcp-atlassian`, update that comment in place with the full contents of `<FEATURE_DIR>/spec.md`. Otherwise, post it as a new comment.
    - Commit `<FEATURE_DIR>/spec.md` to the current branch (do not push to `main`).
 
 4. **Final output:**

@@ -33,7 +33,7 @@ You are running inside an automated, headless software factory. You are NOT in a
      - **Tasks:** Ordered, granular technical implementation steps (exact file paths, functions, schemas, or code changes). Each Task must be atomic enough to map **1:1 to a single git commit**.
 
 3. **Write the Markdown plan (`<FEATURE_DIR>/plan.md`):**
-   - Create or update `<FEATURE_DIR>/plan.md` containing:
+   - Create or update `<FEATURE_DIR>/plan.md` starting with `# Implementation Plan` (omit the issue key and title) followed by:
      - `## Spec Adjustments` (any reviewer feedback from Jira comments incorporated into this plan)
      - `## Phases`
        - For each Phase (`### Phase <N>: <Title>`):
@@ -48,6 +48,7 @@ You are running inside an automated, headless software factory. You are NOT in a
    - Phase 1 uses `"base": "main"` and `"branch": "factory/<key_lower>-p1"`.
    - Phase `N` (`N > 1`) uses `"base": "factory/<key_lower>-p<N-1>"` and `"branch": "factory/<key_lower>-p<N>"`.
    - Output valid JSON matching this exact schema:
+
      ```json
      {
        "feature": "<ISSUE_KEY>",
@@ -59,17 +60,15 @@ You are running inside an automated, headless software factory. You are NOT in a
            "acceptance_criteria": ["Testable criterion 1", "Testable criterion 2"],
            "branch": "factory/<key_lower>-p1",
            "base": "main",
-           "tasks": [
-             "Concrete technical task 1 (exact file/function)",
-             "Concrete technical task 2 (exact file/function)"
-           ]
+           "tasks": ["Concrete technical task 1 (exact file/function)", "Concrete technical task 2 (exact file/function)"]
          }
        ]
      }
      ```
 
 5. **Publish for review:**
-   - Use the `mcp-atlassian` Jira comment tool to post the full Markdown plan as a comment on `<ISSUE_KEY>`.
+   - Check the existing comments on `<ISSUE_KEY>` (already fetched in Step 1) for a comment starting with `# Implementation Plan`.
+   - If found and an edit-comment tool is available in `mcp-atlassian`, update that comment in place with the full contents of `<FEATURE_DIR>/plan.md`. Otherwise, post it as a new comment.
    - Commit both `<FEATURE_DIR>/plan.md` and `<FEATURE_DIR>/stack.json` to the current branch.
 
 6. **Final output:**
