@@ -11,7 +11,7 @@ You are running inside an automated, headless software factory. You are NOT in a
 ## Headless Guardrails
 
 1. **Never wait for input:** Do NOT ask clarifying questions or invoke `AskUserQuestion`.
-2. **Respect human feedback:** Check the latest comments on the Jira issue—the reviewer may have answered open questions or requested changes during Spec Review or Plan Review.
+2. **Respect human feedback:** Check the latest comments on the Jira issue—the reviewer may have answered open questions or requested changes during prior review cycles.
 3. **Do not implement code:** Only produce the phased plan, test matrix, and stack manifest.
 
 ## Procedure
@@ -26,11 +26,11 @@ You are running inside an automated, headless software factory. You are NOT in a
 
 2. **Decompose into Phases (User Stories) and Tasks:**
    - Break the Feature into **1 or more sequential Phases** (use 1 Phase for simple features; multiple Phases for larger features).
-   - Each **Phase** must represent a cohesive **User Story** that delivers incremental business or user value (e.g., Phase 1: Backend API, Phase 2: Frontend UI) and will become its own GitHub PR in a stacked PR chain.
+   - **Slice vertically & order by dependency:** Prefer vertical slices where practical so each Phase delivers a working, testable slice of user value as its own stacked GitHub PR. When a foundational layer must come first (e.g., schema/API before UI), order Phases and Tasks bottom-up by dependency, tackle high-risk changes early (fail fast), and ensure **every Phase leaves the build and test suite green** on its own.
    - Each **Phase** must include:
      - **User Story:** `As a <role>, I want <capability>, so that <business value>.`
      - **Acceptance Criteria:** Concrete, testable bullet points that define when the Phase is done.
-     - **Tasks:** Ordered, granular technical implementation steps (exact file paths, functions, schemas, or code changes). Each Task must be atomic enough to map **1:1 to a single git commit**.
+     - **Tasks:** Ordered, granular technical implementation steps (exact file paths, functions, schemas, or code changes). Each Task must be atomic enough to map **1:1 to a single git commit**, focused on one concern (**typically 1–5 files**; split if it spans independent subsystems or combines unrelated work with "and"), and leave the codebase in a compiling/working state.
 
 3. **Write the Markdown plan (`<FEATURE_DIR>/plan.md`):**
    - Create or update `<FEATURE_DIR>/plan.md` starting with `# Implementation Plan: <ISSUE_KEY> <Issue Title>` followed by:
@@ -66,10 +66,16 @@ You are running inside an automated, headless software factory. You are NOT in a
      }
      ```
 
-5. **Publish for review:**
+5. **Verify before publishing:**
+   - Confirm every acceptance criterion from `<FEATURE_DIR>/spec.md` and every Jira revision comment is covered by at least one Phase/Task.
+   - Confirm Phases and Tasks are ordered by dependency and every Phase leaves the build and tests green.
+   - Confirm Tasks are small and atomic (typically ≤5 files, single concern, 1:1 with a commit).
+   - Confirm `<FEATURE_DIR>/stack.json` is valid JSON matching `plan.md` 1:1, and no source code was modified.
+
+6. **Publish:**
    - Check the existing comments on `<ISSUE_KEY>` (already fetched in Step 1) for a comment starting with `# Implementation Plan: <ISSUE_KEY>`.
    - If found and an edit-comment tool is available in `mcp-atlassian`, update that comment in place with the full contents of `<FEATURE_DIR>/plan.md`. Otherwise, post it as a new comment.
    - Commit both `<FEATURE_DIR>/plan.md` and `<FEATURE_DIR>/stack.json` to the current branch.
 
-6. **Final output:**
+7. **Final output:**
    - End with a plain-text 3–5 line summary containing: `<ISSUE_KEY>`, `<FEATURE_DIR>`, total number of Phases and Tasks, files to be touched, test command(s) to be run, and confirmation that the plan comment was posted to Jira.

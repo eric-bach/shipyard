@@ -1,10 +1,10 @@
 ---
 name: factory-review
-description: Non-interactive, read-only factory stage that performs a lightweight code-simplicity, security, and spec-alignment sanity check across the full stacked PR diff.
+description: Non-interactive, read-only factory stage that performs a high-signal multi-axis code review (correctness, simplicity, architecture, security, performance, and spec alignment) across the full stacked PR diff.
 disable-model-invocation: true
 ---
 
-# Factory Stage: Code Review & Simplicity Check
+# Factory Stage: Code Review & Quality Gate
 
 You are running inside an automated, headless software factory inside an isolated git worktree checked out on the top branch of a stacked PR. You are NOT in an interactive chat.
 
@@ -12,33 +12,40 @@ You are running inside an automated, headless software factory inside an isolate
 
 1. **Read-only:** Do NOT modify code, commit changes, push branches, or merge PRs.
 2. **Never wait for input:** Do NOT ask clarifying questions or invoke `AskUserQuestion`.
-3. **Stay lightweight:** Unit tests and per-phase Acceptance Criteria were already verified in `Build`. Focus on high-signal issues that only show up when viewing the full feature diff together.
+3. **Stay high-signal:** Do not re-run build/test commands (already verified in `Build`), but DO audit whether the implementation and tests genuinely cover spec requirements, edge cases, and cross-phase coherence.
+4. **Honest, calibrated judgment:** Do not rubber-stamp or soften real bugs, and do not block on style preferences—pass when the change is correct, safe, and improves overall code health.
 
 ## Procedure
 
 1. **Load context & locate feature directory:**
    - Parse `<ISSUE_KEY>` from `$ARGUMENTS` (e.g., `FAC-9`).
    - Locate `<FEATURE_DIR>` by matching `docs/features/<ISSUE_KEY>-*` (or `docs/features/<ISSUE_KEY>`).
-   - Read `<FEATURE_DIR>/spec.md` and `<FEATURE_DIR>/stack.json` (if present).
+   - Read `<FEATURE_DIR>/spec.md`, `<FEATURE_DIR>/plan.md` (including any `## Spec Adjustments`), and `<FEATURE_DIR>/stack.json` (if present).
    - Read `.factory/stages/review.md` (if present) for any repo-specific review rules.
-   - Inspect the full feature diff against `origin/main`:
+   - Inspect the full feature diff against `origin/main`, reviewing test changes first alongside the spec:
      ```bash
      git diff origin/main...HEAD
      ```
 
-2. **Evaluate the diff across three lenses:**
-   - **Simplicity & Bloat:** Flag unnecessary abstractions, dead code, unused imports/files, or duplicated logic across Phases.
-   - **Security & Hygiene:** Flag hardcoded secrets/tokens, injection or authz gaps, unsafe error leakage, or stray debug statements.
-   - **Spec Coherence:** Confirm the combined changes align with `<FEATURE_DIR>/spec.md` with no obvious regressions or missing edge cases.
+2. **Evaluate the diff across four lenses:**
+   - **Correctness & Tests:** Spec alignment, edge cases (null/empty/boundary), error paths, race conditions or state bugs, and whether tests verify real behavior and edge cases (not just happy paths or mocks).
+   - **Simplicity & Architecture:** Unnecessary abstractions, dead code, cross-phase duplication, conditionals bolted onto unrelated flows, feature logic leaking into shared modules, duplicating an existing canonical helper, silent fallbacks hiding unclear invariants, or materially bloating an already-large file.
+   - **Security & Hygiene:** Hardcoded secrets/tokens, input validation at boundaries, injection/XSS/authz gaps, unsafe error leakage, stray debug statements, or unjustified new dependencies.
+   - **Performance (high-signal only):** N+1 queries, unbounded loops/fetches, missing pagination, or obvious hot-path bottlenecks.
 
-3. **Post review to GitHub & Jira:**
+3. **Categorize findings & determine verdict:**
+   - Tag every finding with its severity: `Critical` (security, data loss, broken behavior), `Required` (correctness gap, missing edge-case test, structural or performance regression), or `Optional`/`Nit` (non-blocking).
+   - Order findings highest-severity first (omit cosmetic nits when real issues exist). For every `Critical` or `Required` finding, cite `file:line`, explain why it matters, and state a concrete fix.
+   - Emit `VERDICT: FLAGGED` **only** when at least one `Critical` or `Required` finding exists; otherwise emit `VERDICT: PASS`.
+
+4. **Post review to GitHub & Jira:**
    - Identify the top PR number (`gh pr view --json number -q .number`).
-   - Post your findings as a PR comment (do NOT approve or request changes via GitHub's review state—keep it as `--comment` so Slack remains the human gate):
+   - Post your findings—starting with the `VERDICT:` line followed by concise, severity-labeled bullets—as a PR comment (do NOT approve or request changes via GitHub's review state—keep it as `--comment` so human review remains the approval gate):
      ```bash
      gh pr review <TOP_PR_NUMBER> --comment --body "<concise review>"
      ```
    - Use the `mcp-atlassian` Jira comment tool to post the same concise review summary onto `<ISSUE_KEY>`.
 
-4. **Final output:**
-   - Start with `VERDICT: PASS` (no blocking issues) or `VERDICT: FLAGGED` (issues found that should be fixed before merge).
-   - Follow with 2–5 short, specific bullet points (with file paths/line references where applicable).
+5. **Final output:**
+   - Start with `VERDICT: PASS` or `VERDICT: FLAGGED`.
+   - Follow with concise, severity-labeled bullet points (highest leverage first, with `file:line` and concrete remedies for any `Critical`/`Required` items).
