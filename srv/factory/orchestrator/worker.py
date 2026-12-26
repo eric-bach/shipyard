@@ -673,6 +673,7 @@ def handle_approve(ack, body, respond):
             try:
                 merge_pr_stack(issue_key, wt_path, repo_path)
                 transition_issue(issue_key, target)
+                set_run_state(issue_key, target, "done")
                 app.client.chat_postMessage(
                     channel=SLACK_CHANNEL_ID,
                     text=f":rocket: {issue_link} — stacked PRs merged and moved to `{target}`.",
