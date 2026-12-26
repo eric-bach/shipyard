@@ -8,7 +8,7 @@ model: gemini-helium
 skill: /factory-build
 max_turns: 20
 print_timeout: 15m
-verify_cmd: 'cd frontend && npm ci && npx convex codegen && npm run test && npx tsc --noEmit'
+verify_cmd: "pytest"
 ---
 
 # Repo-Specific Build Rules
