@@ -26,8 +26,15 @@ logging.basicConfig(
 log = logging.getLogger("factory-worker")
 
 # --- Config ---
-JIRA_BASE_URL = os.environ["JIRA_BASE_URL"].rstrip("/")
-JIRA_AUTH = HTTPBasicAuth(os.environ["JIRA_EMAIL"], os.environ["JIRA_API_TOKEN"])
+def jira_api_url(site_url: str, cloud_id: str | None) -> str:
+    """Service account tokens only work through Atlassian's API gateway."""
+    return f"https://api.atlassian.com/ex/jira/{cloud_id}" if cloud_id else site_url
+
+
+# These use the same names as mcp-atlassian, which has its own copy of them.
+JIRA_URL = os.environ["JIRA_URL"].rstrip("/")  # links for people
+JIRA_API_URL = jira_api_url(JIRA_URL, os.environ.get("JIRA_CLOUD_ID"))
+JIRA_AUTH = HTTPBasicAuth(os.environ["JIRA_USERNAME"], os.environ["JIRA_API_TOKEN"])
 JIRA_PROJECT_REPO_MAP: dict[str, str] = json.loads(os.environ["JIRA_PROJECT_REPO_MAP"])
 
 SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]
@@ -293,7 +300,7 @@ def fetch_ready_issues():
     jql = f"project IN ({projects}) AND issuetype NOT IN subTaskIssueTypes() AND statusCategory != Done"
 
     resp = requests.get(
-        f"{JIRA_BASE_URL}/rest/api/3/search/jql",
+        f"{JIRA_API_URL}/rest/api/3/search/jql",
         auth=JIRA_AUTH,
         headers={"Accept": "application/json"},
         params={"jql": jql, "fields": "summary,status,labels"},
@@ -304,7 +311,7 @@ def fetch_ready_issues():
 
 
 def transition_issue(issue_key: str, target_status: str) -> bool:
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}/transitions"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}/transitions"
     resp = requests.get(url, auth=JIRA_AUTH, timeout=15)
     resp.raise_for_status()
 
@@ -364,7 +371,7 @@ def build_phase_adf(phase: dict) -> dict:
 
 
 def create_subtask(parent_key: str, project_key: str, summary: str, description: str | dict) -> str:
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue"
+    url = f"{JIRA_API_URL}/rest/api/3/issue"
     adf_doc = (
         description
         if isinstance(description, dict)
@@ -389,7 +396,7 @@ def create_subtask(parent_key: str, project_key: str, summary: str, description:
 
 
 def add_label(issue_key: str, label: str):
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}"
     resp = requests.put(
         url,
         auth=JIRA_AUTH,
@@ -401,7 +408,7 @@ def add_label(issue_key: str, label: str):
 
 
 def remove_label(issue_key: str, label: str):
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}"
     resp = requests.put(
         url,
         auth=JIRA_AUTH,
@@ -412,7 +419,7 @@ def remove_label(issue_key: str, label: str):
 
 
 def add_comment(issue_key: str, text: str):
-    url = f"{JIRA_BASE_URL}/rest/api/3/issue/{issue_key}/comment"
+    url = f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}/comment"
     payload = {
         "body": {
             "type": "doc",
@@ -866,7 +873,7 @@ def post_review_card(
     repo_name: str | None = None,
     flagged: bool = False,
 ):
-    issue_url = f"{JIRA_BASE_URL}/browse/{issue_key}"
+    issue_url = f"{JIRA_URL}/browse/{issue_key}"
     payload = json.dumps({
         "issue_key": issue_key,
         "summary": summary,
@@ -938,7 +945,7 @@ def post_phase_review_card(
 ):
     phase_id = phase["phase_id"]
     is_final = phase_id == total_phases
-    issue_url = f"{JIRA_BASE_URL}/browse/{issue_key}"
+    issue_url = f"{JIRA_URL}/browse/{issue_key}"
     btn_text = f"Approve -> {stage['next_status']}" if is_final else f"Approve Phase {phase_id}/{total_phases}"
 
     payload = json.dumps({
@@ -1005,7 +1012,7 @@ def handle_approve(ack, body, respond):
     issue_key = data["issue_key"]
     summary = data.get("summary", "")
     target = data["target"]
-    issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}: {summary}>*"
+    issue_link = f"*<{JIRA_URL}/browse/{issue_key}|{issue_key}: {summary}>*"
 
     # 1. Review stage approval -> merge stacked PRs and move to Done
     if data.get("merge_stack"):
@@ -1120,7 +1127,7 @@ def handle_retry(ack, body, respond):
     ack()
     data = json.loads(body["actions"][0]["value"])
     issue_key, status, phase_id = data["issue_key"], data["status"], data["phase_id"]
-    issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}>*"
+    issue_link = f"*<{JIRA_URL}/browse/{issue_key}|{issue_key}>*"
 
     phase = first_unfinished_phase(get_phases(issue_key))
     same_phase = phase_id is None or (phase is not None and phase["phase_id"] == phase_id)
@@ -1179,7 +1186,7 @@ def handle_send_back(ack, body, respond):
     ack()
     data = json.loads(body["actions"][0]["value"])
     issue_key = data["issue_key"]
-    issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}: {data.get('summary', '')}>*"
+    issue_link = f"*<{JIRA_URL}/browse/{issue_key}|{issue_key}: {data.get('summary', '')}>*"
     if get_run(issue_key) != (data["status"], "done"):
         respond(out_of_date(issue_link), replace_original=False)
         return
@@ -1240,7 +1247,7 @@ def handle_reject_submission(ack, body, client):
         summary = data.get("summary", "")
         status = data.get("status", "current stage")
         done_label = data.get("done_label")
-        issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}: {summary}>*"
+        issue_link = f"*<{JIRA_URL}/browse/{issue_key}|{issue_key}: {summary}>*"
 
         try:
             # Ignore old or repeated submissions, so they cannot restart work that has moved on

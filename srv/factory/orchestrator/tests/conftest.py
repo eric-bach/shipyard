@@ -16,8 +16,9 @@ _TMP = Path(tempfile.gettempdir()) / "factory-worker-tests-unused"
 # Overwrite rather than setdefault, so real values in the shell are never used.
 os.environ.update(
     {
-        "JIRA_BASE_URL": "https://jira.example.test",
-        "JIRA_EMAIL": "factory@example.test",
+        "JIRA_URL": "https://jira.example.test",
+        "JIRA_CLOUD_ID": "",
+        "JIRA_USERNAME": "factory@example.test",
         "JIRA_API_TOKEN": "test-jira-token",
         "JIRA_PROJECT_REPO_MAP": '{"FAC": "sandbox"}',
         "SLACK_BOT_TOKEN": "xoxb-test",
