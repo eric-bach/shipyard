@@ -4,7 +4,7 @@ next_status: Review
 done_label: pr-ready
 skill: /factory-build
 harness: claude
-model: claude-opus-5-6
+model: claude-sonnet-5-6
 # fallback_harness: agy
 # fallback_model: gemini-helium
 max_turns: 60
