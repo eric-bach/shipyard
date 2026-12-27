@@ -41,6 +41,16 @@ SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]
 SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]
 SLACK_CHANNEL_ID = os.environ["SLACK_CHANNEL_ID"]
 
+
+def parse_approver_ids(value: str | None) -> set[str]:
+    ids = {name.strip() for name in (value or "").split(",")} - {""}
+    if not ids:
+        raise SystemExit("Set SLACK_APPROVER_IDS to the Slack member IDs that may approve, reject and retry")
+    return ids
+
+
+SLACK_APPROVER_IDS = parse_approver_ids(os.environ.get("SLACK_APPROVER_IDS"))
+
 SUPPORTED_HARNESSES = ("claude", "agy")
 DEFAULT_TIMEOUT = "10m"
 DEFAULT_TOOLS = "Bash,Read,Write,Edit,mcp__mcp-atlassian__*"
@@ -1037,6 +1047,34 @@ def post_phase_review_card(
 
 def out_of_date(issue_link: str) -> str:
     return f":information_source: {issue_link}: this message is out of date, so nothing was changed."
+
+
+@app.middleware
+def require_approver(body, context, ack, next):
+    """Runs before every Slack handler, so new buttons are covered too."""
+    if body.get("type") == "event_callback":  # channel activity, not something a person clicked
+        return next()
+
+    if body.get("actions"):
+        action, value = body["actions"][0].get("action_id"), body["actions"][0].get("value")
+    else:
+        view = body.get("view", {})
+        action, value = view.get("callback_id"), view.get("private_metadata")
+    data = json.loads(value or "{}")
+    phase = f" (Phase {data['phase_id']})" if data.get("phase_id") else ""
+    what = f"{action} by {context.user_id} on {data.get('issue_key')}{phase}"
+
+    if context.user_id in SLACK_APPROVER_IDS:
+        log.info("Slack action: %s", what)
+        return next()
+
+    log.warning("Refused %s", what)
+    app.client.chat_postEphemeral(
+        channel=SLACK_CHANNEL_ID,
+        user=context.user_id,
+        text=f":lock: Only factory approvers can do that. Your Slack member ID is `{context.user_id}`.",
+    )
+    return ack()
 
 
 @app.action("factory_approve")

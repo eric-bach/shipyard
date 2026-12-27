@@ -6,6 +6,7 @@ import sys
 from unittest.mock import Mock
 
 import pytest
+from slack_bolt import BoltRequest, BoltResponse
 
 SITE = "https://jira.example.test"
 GATEWAY = "https://api.atlassian.com/ex/jira/cloud-123"
@@ -150,3 +151,67 @@ def test_agy_warns_that_it_cannot_limit_tools(command, caplog):
         cmd = command(harness="agy", disallowed_tools=["Write"])
     assert "--disallowedTools" not in cmd
     assert "agy cannot limit tools" in caplog.text
+
+
+# --- Slack approvers ---
+BUTTONS = ("factory_approve", "factory_reject", "factory_retry", "factory_send_back")
+ACTIONS = (*BUTTONS, "factory_reject_modal")
+
+
+@pytest.fixture
+def send(monkeypatch, worker):
+    """Sends a Slack action through Bolt. Returns whether its handler ran, and any private reply."""
+
+    def _send(action, user):
+        run = Mock(return_value=BoltResponse(status=200))
+        private_reply = Mock()
+        monkeypatch.setattr(worker.app._listener_runner, "run", run)
+        monkeypatch.setattr(worker.app.client, "chat_postEphemeral", private_reply)
+
+        body = {"team": {"id": "T_TEST"}, "user": {"id": user}}
+        value = json.dumps({"issue_key": "FAC-1", "phase_id": 2})
+        if action in BUTTONS:
+            body |= {"type": "block_actions", "actions": [{"type": "button", "action_id": action, "value": value}]}
+        else:
+            view = {"type": "modal", "callback_id": action, "private_metadata": value}
+            body |= {"type": "view_submission", "view": view}
+
+        response = worker.app.dispatch(BoltRequest(mode="socket_mode", body=body))
+        assert response.status == 200
+        return run.called, private_reply
+
+    return _send
+
+
+def test_every_slack_handler_is_covered_here(worker):
+    assert len(worker.app._listeners) == len(ACTIONS)
+
+
+@pytest.mark.parametrize("action", ACTIONS)
+def test_approver_can_use_every_action(send, caplog, action):
+    with caplog.at_level(logging.INFO):
+        handled, private_reply = send(action, "U_APPROVER")
+
+    assert handled
+    private_reply.assert_not_called()
+    assert f"{action} by U_APPROVER on FAC-1 (Phase 2)" in caplog.text
+
+
+@pytest.mark.parametrize("action", ACTIONS)
+def test_other_users_are_refused_privately(send, slack, caplog, action):
+    handled, private_reply = send(action, "U_OTHER")
+
+    assert not handled
+    assert private_reply.call_args.kwargs["user"] == "U_OTHER"
+    slack.assert_not_called()
+    assert f"Refused {action} by U_OTHER on FAC-1 (Phase 2)" in caplog.text
+
+
+def test_approver_ids_are_read_from_a_list(worker):
+    assert worker.parse_approver_ids("U1, U2,") == {"U1", "U2"}
+
+
+@pytest.mark.parametrize("value", [None, "", " , "])
+def test_worker_needs_an_approver(worker, value):
+    with pytest.raises(SystemExit, match="SLACK_APPROVER_IDS"):
+        worker.parse_approver_ids(value)

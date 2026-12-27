@@ -10,6 +10,7 @@ import dotenv
 import pytest
 import requests
 from slack_sdk import WebClient
+from slack_sdk.web import SlackResponse
 
 _TMP = Path(tempfile.gettempdir()) / "factory-worker-tests-unused"
 
@@ -24,6 +25,7 @@ os.environ.update(
         "SLACK_BOT_TOKEN": "xoxb-test",
         "SLACK_APP_TOKEN": "xapp-test",
         "SLACK_CHANNEL_ID": "C_TEST",
+        "SLACK_APPROVER_IDS": "U_APPROVER",
         "FACTORY_REPOS_DIR": str(_TMP / "repos"),
         "FACTORY_WORKTREES_DIR": str(_TMP / "worktrees"),
         "FACTORY_DB_PATH": str(_TMP / "factory.db"),
@@ -32,12 +34,15 @@ os.environ.update(
 
 # worker.py loads the server's .env and builds the Slack App at import time.
 dotenv.load_dotenv = lambda *args, **kwargs: False
-WebClient.auth_test = lambda self, **kwargs: {
-    "ok": True,
-    "bot_id": "B_TEST",
-    "user_id": "U_BOT",
-    "team_id": "T_TEST",
-}
+WebClient.auth_test = lambda self, **kwargs: SlackResponse(
+    client=self,
+    http_verb="POST",
+    api_url="auth.test",
+    req_args={},
+    data={"ok": True, "bot_id": "B_TEST", "user_id": "U_BOT", "team_id": "T_TEST"},
+    headers={},
+    status_code=200,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
