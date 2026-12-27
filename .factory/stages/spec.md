@@ -2,9 +2,9 @@
 board_status: 'Spec'
 next_status: 'Plan'
 done_label: 'spec-ready'
-harness: agy
-# fallback_harness: claude
-model: gemini-4-neon-high
+harness: claude
+# fallback_harness: agy
+model: claude-fable-5-2
 skill: /factory-spec
 max_turns: 12
 print_timeout: 20m
