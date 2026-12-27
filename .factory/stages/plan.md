@@ -1,13 +1,14 @@
 ---
-board_status: 'Plan'
-next_status: 'Build'
-done_label: 'plan-ready'
-harness: claude
-# fallback_harness: agy
-model: claude-fable-5-2
+board_status: Plan
+next_status: Build
+done_label: plan-ready
 skill: /factory-plan
-max_turns: 15
-print_timeout: 20m
+harness: claude
+model: claude-fable-5-2
+# fallback_harness: agy
+# fallback_model: gemini-4-neon-high
+max_turns: 40
+timeout: 20m
 ---
 
 # Repo-Specific Planning Rules

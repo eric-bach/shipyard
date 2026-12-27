@@ -1,13 +1,14 @@
 ---
-board_status: 'Spec'
-next_status: 'Plan'
-done_label: 'spec-ready'
-harness: claude
-# fallback_harness: agy
-model: claude-fable-5-2
+board_status: Spec
+next_status: Plan
+done_label: spec-ready
 skill: /factory-spec
-max_turns: 12
-print_timeout: 20m
+harness: claude
+model: claude-fable-5-2
+# fallback_harness: agy
+# fallback_model: gemini-4-neon-high
+max_turns: 40
+timeout: 20m
 ---
 
 # Repo-Specific Spec Rules

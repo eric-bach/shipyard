@@ -32,8 +32,8 @@ SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]
 SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]
 SLACK_CHANNEL_ID = os.environ["SLACK_CHANNEL_ID"]
 
-DEFAULT_HARNESS = "claude"
-DEFAULT_FALLBACK_HARNESS = "agy"
+SUPPORTED_HARNESSES = ("claude", "agy")
+DEFAULT_TIMEOUT = "10m"
 
 REPOS_DIR = Path(os.environ["FACTORY_REPOS_DIR"])
 WORKTREES_DIR = Path(os.environ["FACTORY_WORKTREES_DIR"])
@@ -478,6 +478,8 @@ def parse_timeout_seconds(val: str, default: int = 900) -> int:
 def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path):
     prompt = f"{skill} {issue_key}"
     model = stage.get("model")
+    # `print_timeout` is the older name for `timeout`
+    timeout = str(stage.get("timeout") or stage.get("print_timeout") or DEFAULT_TIMEOUT)
 
     if harness == "claude":
         cmd = [
@@ -491,6 +493,8 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
             "--output-format",
             "json",
         ]
+        if stage.get("max_budget_usd"):
+            cmd.extend(["--max-budget-usd", str(stage["max_budget_usd"])])
     elif harness == "agy":
         cmd = [
             "agy",
@@ -498,7 +502,7 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
             prompt,
             "--dangerously-skip-permissions",
             "--print-timeout",
-            str(stage.get("print_timeout", "10m")),
+            timeout,
             "--output-format",
             "json",
         ]
@@ -509,13 +513,42 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
         cmd.extend(["--model", model])
 
     log.info("Running [%s | model=%s] in %s: %s", harness, model or "default", cwd, prompt)
-    print_timeout = str(stage.get("print_timeout", "10m"))
-    proc_timeout = parse_timeout_seconds(print_timeout, default=600) + 60
+    proc_timeout = parse_timeout_seconds(timeout, default=600) + 60
     proc = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=proc_timeout)
 
     if proc.returncode != 0:
         log.error("Harness stderr: %s", proc.stderr)
     return proc.returncode, proc.stdout, proc.stderr
+
+
+def check_harness_config(stage: dict):
+    """Fail early, and clearly, if the stage file does not name a usable harness."""
+    supported = ", ".join(SUPPORTED_HARNESSES)
+    where = f".factory/stages config for '{stage.get('board_status', 'unknown')}'"
+
+    harness = stage.get("harness")
+    if not harness:
+        raise ValueError(f"No `harness` set in {where}. Use one of: {supported}")
+    for key in ("harness", "fallback_harness"):
+        value = stage.get(key)
+        if value and value not in SUPPORTED_HARNESSES:
+            raise ValueError(f"Unsupported `{key}: {value}` in {where}. Use one of: {supported}")
+
+
+def run_stage(stage: dict, skill_args: str, cwd: Path):
+    """Run the stage's harness, then its fallback only if one is configured."""
+    check_harness_config(stage)
+    harness = stage["harness"]
+    rc, out, err = run_harness(harness, stage["skill"], skill_args, stage, cwd)
+
+    fallback = stage.get("fallback_harness")
+    if rc != 0 and fallback and fallback != harness:
+        log.warning("%s failed (rc=%s) for %s; falling back to %s", harness, rc, skill_args, fallback)
+        # Model IDs are harness-specific, so never pass the primary model to the fallback
+        fallback_stage = {**stage, "model": stage.get("fallback_model")}
+        rc, out, err = run_harness(fallback, stage["skill"], skill_args, fallback_stage, cwd)
+
+    return rc, out, err
 
 
 def extract_summary(stdout: str, stderr: str) -> str:
@@ -914,16 +947,7 @@ def run_phase_build(
     update_phase(issue_key, phase_id, "running")
     try:
         checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
-        harness = stage.get("harness", DEFAULT_HARNESS)
-        fallback = stage.get("fallback_harness", DEFAULT_FALLBACK_HARNESS)
-        skill = stage["skill"]
-        skill_args = f"{issue_key} --phase {phase_id}"
-
-        rc, out, err = run_harness(harness, skill, skill_args, stage, wt_path)
-        if rc != 0 and fallback and fallback != harness:
-            log.warning("%s failed (rc=%s) for %s P%s; falling back to %s", harness, rc, issue_key, phase_id, fallback)
-            rc, out, err = run_harness(fallback, skill, skill_args, stage, wt_path)
-
+        rc, out, err = run_stage(stage, f"{issue_key} --phase {phase_id}", wt_path)
         output_text = extract_summary(out, err)
         if rc == 0:
             pr_number = get_pr_number(phase["branch"], wt_path)
@@ -993,6 +1017,7 @@ def process_issue(issue: dict):
 
     set_run_state(issue_key, status, "running")
     try:
+        check_harness_config(stage)
         wt_path = ensure_worktree(repo_path, issue_key)
         resolve_feature_dir(wt_path, issue_key, summary)
 
@@ -1014,15 +1039,7 @@ def process_issue(issue: dict):
             if phases:
                 subprocess.run(["git", "checkout", phases[-1]["branch"]], cwd=wt_path, check=True)
 
-        harness = stage.get("harness", DEFAULT_HARNESS)
-        fallback = stage.get("fallback_harness", DEFAULT_FALLBACK_HARNESS)
-        skill = stage["skill"]
-
-        rc, out, err = run_harness(harness, skill, issue_key, stage, wt_path)
-        if rc != 0 and fallback and fallback != harness:
-            log.warning("%s failed (rc=%s) for %s; falling back to %s", harness, rc, issue_key, fallback)
-            rc, out, err = run_harness(fallback, skill, issue_key, stage, wt_path)
-
+        rc, out, err = run_stage(stage, issue_key, wt_path)
         output_text = extract_summary(out, err)
         if rc == 0:
             if done_label:

@@ -1,0 +1,20 @@
+[project]
+name = "factory-orchestrator"
+version = "0.1.0"
+description = "Runs the software factory stages from Jira, Slack and GitHub"
+requires-python = ">=3.10"
+dependencies = [
+    "python-dotenv>=1.0,<2",
+    "PyYAML>=6.0,<7",
+    "requests>=2.31,<3",
+    "slack_bolt>=1.18,<2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
