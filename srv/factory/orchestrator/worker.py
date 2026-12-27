@@ -90,6 +90,22 @@ def init_db():
             """
         )
 
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feedback (
+                id INTEGER PRIMARY KEY,
+                issue_key TEXT NOT NULL,
+                status TEXT NOT NULL, -- board status of the stage that must act on it
+                phase_id INTEGER, -- NULL for stages without phases
+                source TEXT NOT NULL, -- board status of the stage that was rejected
+                attempt INTEGER NOT NULL, -- the attempt this feedback is for; the first run is 1
+                text TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
 
 def is_already_handled(issue_key: str, status: str) -> bool:
     with db_lock, sqlite3.connect(DB_PATH) as conn:
@@ -225,6 +241,50 @@ def next_runnable_phase(phases: list[dict]) -> dict | None:
     """The first unfinished phase, if it is ready to start. Later phases never jump ahead of it."""
     phase = first_unfinished_phase(phases)
     return phase if phase and phase["state"] == "pending" else None
+
+
+def save_feedback(issue_key: str, status: str, phase_id: int | None, source: str, text: str):
+    """Store rejection feedback for the stage or phase that will re-run."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        # `IS` also matches NULL phase IDs
+        last = conn.execute(
+            """
+            SELECT attempt, source, text, resolved FROM feedback
+            WHERE issue_key = ? AND status = ? AND phase_id IS ? ORDER BY id DESC LIMIT 1
+            """,
+            (issue_key, status, phase_id),
+        ).fetchone()
+        if last and last[1:] == (source, text, 0):
+            return  # the same form was submitted again
+        conn.execute(
+            "INSERT INTO feedback (issue_key, status, phase_id, source, attempt, text) VALUES (?, ?, ?, ?, ?, ?)",
+            (issue_key, status, phase_id, source, last[0] + 1 if last else 2, text),
+        )
+
+
+def resolve_feedback(issue_key: str, status: str, phase_id: int | None):
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "UPDATE feedback SET resolved = 1 WHERE issue_key = ? AND status = ? AND phase_id IS ?",
+            (issue_key, status, phase_id),
+        )
+
+
+def with_feedback(first_line: str, issue_key: str, status: str, phase_id: int | None) -> str:
+    """Build the skill input: the first line, then any feedback not yet approved."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            """
+            SELECT attempt, source, text FROM feedback
+            WHERE issue_key = ? AND status = ? AND phase_id IS ? AND resolved = 0 ORDER BY id
+            """,
+            (issue_key, status, phase_id),
+        ).fetchall()
+    if not rows:
+        return first_line
+    parts = [first_line, "## Reviewer Feedback", "If points conflict, follow the latest attempt."]
+    parts += [f"### For attempt {attempt}\nSource: {source}\n\n{text}" for attempt, source, text in rows]
+    return "\n\n".join(parts)
 
 
 # --- Jira Helpers ---
@@ -679,12 +739,12 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
     if model:
         cmd.extend(["--model", model])
 
-    log.info("Running [%s | model=%s] in %s: %s", harness, model or "default", cwd, prompt)
+    log.info("Running [%s | model=%s] in %s: %s", harness, model or "default", cwd, prompt.splitlines()[0])
     proc_timeout = parse_timeout_seconds(timeout, default=600) + 60
     try:
         rc, out, err = run_cli(cmd, cwd, proc_timeout)
     except subprocess.TimeoutExpired:
-        log.error("%s timed out after %ss: %s", harness, proc_timeout, prompt)
+        log.error("%s timed out after %ss: %s", harness, proc_timeout, prompt.splitlines()[0])
         return StageResult(False, "", f"{harness} timed out after {proc_timeout // 60} minutes", harness_error=True)
 
     if rc != 0:
@@ -739,6 +799,18 @@ def check_harness_config(stage: dict):
             raise ValueError(f"Unsupported `{key}: {value}` in {where}. Use one of: {supported}")
 
 
+VERDICT_LINE = re.compile(r"VERDICT:\s*(PASS|FLAGGED)")
+
+
+def is_flagged(review: str) -> bool:
+    """Read the review's verdict. Raise ValueError if it is missing or contradictory."""
+    matches = (VERDICT_LINE.fullmatch(line.strip(" *`#")) for line in review.splitlines())
+    verdicts = {m.group(1) for m in matches if m}
+    if len(verdicts) != 1:
+        raise ValueError("the review did not give one clear `VERDICT: PASS` or `VERDICT: FLAGGED`")
+    return verdicts == {"FLAGGED"}
+
+
 def run_stage(stage: dict, skill_args: str, cwd: Path) -> StageResult:
     """Run the stage's harness, then its fallback if that CLI failed and one is configured."""
     check_harness_config(stage)
@@ -747,7 +819,7 @@ def run_stage(stage: dict, skill_args: str, cwd: Path) -> StageResult:
 
     fallback = stage.get("fallback_harness")
     if result.harness_error and fallback and fallback != harness:
-        log.warning("%s for %s; falling back to %s", result.reason, skill_args, fallback)
+        log.warning("%s for %s; falling back to %s", result.reason, skill_args.splitlines()[0], fallback)
         # Model IDs are harness-specific, so never pass the primary model to the fallback
         fallback_stage = {**stage, "model": stage.get("fallback_model")}
         result = run_harness(fallback, stage["skill"], skill_args, fallback_stage, cwd)
@@ -792,6 +864,7 @@ def post_review_card(
     output: str,
     merge_stack: bool = False,
     repo_name: str | None = None,
+    flagged: bool = False,
 ):
     issue_url = f"{JIRA_BASE_URL}/browse/{issue_key}"
     payload = json.dumps({
@@ -804,38 +877,50 @@ def post_review_card(
         "repo_name": repo_name,
     })
 
-    btn_text = "Approve & Merge Stack" if merge_stack else f"Approve -> {next_status}"
+    def button(text: str, action_id: str, **extra) -> dict:
+        label = {"type": "plain_text", "text": text}
+        return {"type": "button", "text": label, "action_id": action_id, "value": payload, **extra}
+
+    if flagged:
+        headline = "review found problems"
+        next_step = ":warning: *Review found problems*"
+        buttons = [
+            button("Send findings to Build", "factory_send_back", style="primary"),
+            button("Send back with comments", "factory_reject"),
+            button(
+                "Merge anyway",
+                "factory_approve",
+                style="danger",
+                confirm={
+                    "title": {"type": "plain_text", "text": "Merge despite the findings?"},
+                    "text": {"type": "plain_text", "text": "The review found problems that have not been fixed."},
+                    "confirm": {"type": "plain_text", "text": "Merge anyway"},
+                    "deny": {"type": "plain_text", "text": "Cancel"},
+                    "style": "danger",
+                },
+            ),
+        ]
+    else:
+        headline = f"ready for {next_status}"
+        next_step = f"*Next stage:* `{next_status}`"
+        btn_text = "Approve & Merge Stack" if merge_stack else f"Approve -> {next_status}"
+        buttons = [
+            button(btn_text, "factory_approve", style="primary"),
+            button("Reject", "factory_reject", style="danger"),
+        ]
 
     app.client.chat_postMessage(
         channel=SLACK_CHANNEL_ID,
-        text=f"{issue_key}: {summary} — ready for {next_status}",
+        text=f"{issue_key}: {summary} — {headline}",
         blocks=[
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"*<{issue_url}|{issue_key}: {summary}>*\n*Next stage:* `{next_status}` | *Model:* `{model}`\n\n```{output[:2500]}```",
+                    "text": f"*<{issue_url}|{issue_key}: {summary}>*\n{next_step} | *Model:* `{model}`\n\n```{output[:2500]}```",
                 },
             },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": btn_text},
-                        "style": "primary",
-                        "action_id": "factory_approve",
-                        "value": payload,
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Reject"},
-                        "style": "danger",
-                        "action_id": "factory_reject",
-                        "value": payload,
-                    },
-                ],
-            },
+            {"type": "actions", "elements": buttons},
         ],
     )
 
@@ -956,6 +1041,7 @@ def handle_approve(ack, body, respond):
     # 2. Standard non-phased approval (Spec, Plan, or legacy Build)
     if not data.get("is_phase"):
         if transition_issue(issue_key, target):
+            resolve_feedback(issue_key, data["status"], None)
             respond(f":white_check_mark: {issue_link} approved and moved to `{target}`.")
         else:
             respond(f":warning: Failed to move {issue_link} to `{target}`. Check worker logs.")
@@ -999,6 +1085,7 @@ def handle_approve(ack, body, respond):
             log.exception("Could not close sub-task %s", subtask_key)
 
     if phase_id < total_phases:
+        resolve_feedback(issue_key, status, phase_id)
         respond(f":white_check_mark: {issue_link} *Phase {phase_id}/{total_phases}* approved. Starting Phase {phase_id + 1}...{ci_note}")
 
         threading.Thread(
@@ -1016,6 +1103,7 @@ def handle_approve(ack, body, respond):
             update_phase(issue_key, phase_id, "awaiting_review")
             respond(f":warning: {issue_link} not approved. Jira error: `{exc}`", replace_original=False)
             return
+        resolve_feedback(issue_key, status, phase_id)
         if moved:
             respond(f":white_check_mark: {issue_link} final phase approved and moved to `{target}`.{ci_note}")
         else:
@@ -1058,6 +1146,52 @@ def handle_retry(ack, body, respond):
 
     # Keep the failure details but swap the button for a note
     note = f":repeat: Retry queued. It starts within about {POLL_INTERVAL} seconds."
+    blocks = body["message"]["blocks"][:-1] + [{"type": "section", "text": {"type": "mrkdwn", "text": note}}]
+    respond(text=note, blocks=blocks, replace_original=True)
+
+
+def send_review_to_build(data: dict, reason: str | None = None):
+    """Re-open the top phase and move the ticket back to Build. Raises if Jira refuses."""
+    issue_key, status = data["issue_key"], data["status"]
+    if data.get("done_label"):
+        remove_label(issue_key, data["done_label"])
+
+    # Also strip Build's done_label (e.g., pr-ready) so Build doesn't skip re-running
+    if data.get("repo_name"):
+        build_stage = load_stage_config(REPOS_DIR / data["repo_name"], "Build")
+        if build_stage and build_stage.get("done_label"):
+            remove_label(issue_key, str(build_stage["done_label"]))
+
+    # Keep the Review run recorded until the ticket moves, so the poller cannot restart Review
+    phases = get_phases(issue_key)
+    if phases:
+        top_phase = phases[-1]["phase_id"]
+        if reason:
+            save_feedback(issue_key, "Build", top_phase, status, reason)
+        claim_phase(issue_key, top_phase, "approved", "pending")
+    if not transition_issue(issue_key, "Build"):
+        raise RuntimeError("Jira has no transition to Build")
+
+
+@app.action("factory_send_back")
+def handle_send_back(ack, body, respond):
+    """Return a flagged review to Build. Its findings were saved when the review finished."""
+    ack()
+    data = json.loads(body["actions"][0]["value"])
+    issue_key = data["issue_key"]
+    issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}: {data.get('summary', '')}>*"
+    if get_run(issue_key) != (data["status"], "done"):
+        respond(out_of_date(issue_link), replace_original=False)
+        return
+    try:
+        send_review_to_build(data)
+    except Exception as exc:
+        log.exception("Could not send %s back to Build", issue_key)
+        respond(f":warning: Could not send {issue_link} back to Build: `{exc}`", replace_original=False)
+        return
+
+    # Keep the findings but swap the buttons for a note
+    note = ":leftwards_arrow_with_hook: Findings sent back to `Build`."
     blocks = body["message"]["blocks"][:-1] + [{"type": "section", "text": {"type": "mrkdwn", "text": note}}]
     respond(text=note, blocks=blocks, replace_original=True)
 
@@ -1124,6 +1258,7 @@ def handle_reject_submission(ack, body, client):
                 phase_id = data["phase_id"]
                 total_phases = data["total_phases"]
                 add_comment(issue_key, f"[Rejected in {status} — Phase {phase_id}/{total_phases} via Slack]\n\n{reason}")
+                save_feedback(issue_key, status, phase_id, status, reason)
                 if not claim_phase(issue_key, phase_id, "awaiting_review", "pending"):
                     return
 
@@ -1142,21 +1277,7 @@ def handle_reject_submission(ack, body, client):
             # 2. Review rejection -> reset top Phase and send back to Build
             if data.get("merge_stack"):
                 add_comment(issue_key, f"[Rejected in {status} via Slack]\n\n{reason}")
-                if done_label:
-                    remove_label(issue_key, done_label)
-
-                # Also strip Build's done_label (e.g., pr-ready) so Build doesn't skip re-running
-                if data.get("repo_name"):
-                    build_stage = load_stage_config(REPOS_DIR / data["repo_name"], "Build")
-                    if build_stage and build_stage.get("done_label"):
-                        remove_label(issue_key, str(build_stage["done_label"]))
-
-                # Keep the Review run recorded until the ticket moves, so the poller cannot restart Review
-                phases = get_phases(issue_key)
-                if phases:
-                    update_phase(issue_key, phases[-1]["phase_id"], "pending")
-                if not transition_issue(issue_key, "Build"):
-                    raise RuntimeError("Jira has no transition to Build")
+                send_review_to_build(data, reason)
 
                 msg_text = (
                     f":x: {issue_link} rejected in `{status}`. "
@@ -1172,6 +1293,7 @@ def handle_reject_submission(ack, body, client):
             add_comment(issue_key, f"[Rejected in {status} via Slack]\n\n{reason}")
             if done_label:
                 remove_label(issue_key, done_label)
+            save_feedback(issue_key, status, None, status, reason)
             release_run(issue_key, status, "done")
 
             msg_text = f":x: {issue_link} rejected in `{status}`. Feedback posted to Jira; queued for re-run.\n> {reason}"
@@ -1318,7 +1440,8 @@ def run_phase_build(
     try:
         with lock:
             checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
-        result = run_stage(stage, f"{issue_key} --phase {phase_id}", wt_path)
+        skill_input = with_feedback(f"{issue_key} --phase {phase_id}", issue_key, status, phase_id)
+        result = run_stage(stage, skill_input, wt_path)
         if result.ok:
             pr_number = get_pr_number(phase["branch"], wt_path)
             if not pr_number:
@@ -1426,14 +1549,22 @@ def process_issue(issue: dict):
             if phases:
                 subprocess.run(["git", "checkout", phases[-1]["branch"]], cwd=wt_path, check=True)
 
-        result = run_stage(stage, issue_key, wt_path)
+        result = run_stage(stage, with_feedback(issue_key, issue_key, status, None), wt_path)
+        flagged = False
         if result.ok:
             try:
                 check_artifacts(skill, wt_path, issue_key)
+                flagged = is_review and is_flagged(result.text)
             except ValueError as exc:
                 result = StageResult(False, result.text, str(exc))
         if result.ok:
-            if done_label:
+            if is_review and phases:
+                # Replace any older findings with this review's, ready for Build if it is sent back
+                top_phase = phases[-1]["phase_id"]
+                resolve_feedback(issue_key, "Build", top_phase)
+                if flagged:
+                    save_feedback(issue_key, "Build", top_phase, status, result.text)
+            if done_label and not flagged:
                 add_label(issue_key, done_label)
             set_run_state(issue_key, status, "done")
             post_review_card(
@@ -1446,6 +1577,7 @@ def process_issue(issue: dict):
                 result.text,
                 merge_stack=is_review,
                 repo_name=repo_name,
+                flagged=flagged,
             )
         else:
             set_run_state(issue_key, status, "failed")

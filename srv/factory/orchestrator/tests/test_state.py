@@ -145,7 +145,7 @@ def click_approve(worker, card):
     return respond
 
 
-def submit_reject(monkeypatch, worker, card):
+def submit_reject(monkeypatch, worker, card, reason="Fix it"):
     """Submit the reject form and wait for its background thread."""
     threads = []
 
@@ -156,7 +156,7 @@ def submit_reject(monkeypatch, worker, card):
 
     monkeypatch.setattr(worker.threading, "Thread", RecordedThread)
     client = Mock()
-    values = {"reason_block": {"reason_input": {"value": "Fix it"}}}
+    values = {"reason_block": {"reason_input": {"value": reason}}}
     view = {"private_metadata": json.dumps(card), "state": {"values": values}}
     worker.handle_reject_submission(Mock(), {"view": view}, client)
     for thread in threads:
