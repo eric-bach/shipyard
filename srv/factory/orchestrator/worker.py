@@ -43,6 +43,7 @@ SLACK_CHANNEL_ID = os.environ["SLACK_CHANNEL_ID"]
 
 SUPPORTED_HARNESSES = ("claude", "agy")
 DEFAULT_TIMEOUT = "10m"
+DEFAULT_TOOLS = "Bash,Read,Write,Edit,mcp__mcp-atlassian__*"
 
 REPOS_DIR = Path(os.environ["FACTORY_REPOS_DIR"])
 WORKTREES_DIR = Path(os.environ["FACTORY_WORKTREES_DIR"])
@@ -733,6 +734,10 @@ def run_cli(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     return proc.returncode, out, err
 
 
+def tool_list(value: str | list[str]) -> str:
+    return value if isinstance(value, str) else ",".join(value)
+
+
 def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path) -> StageResult:
     prompt = f"{skill} {issue_key}"
     model = stage.get("model")
@@ -745,15 +750,20 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
             "-p",
             prompt,
             "--allowedTools",
-            "Bash,Read,Write,Edit,mcp__mcp-atlassian__*",
+            tool_list(stage.get("allowed_tools") or DEFAULT_TOOLS),
             "--max-turns",
             str(stage.get("max_turns", 15)),
             "--output-format",
             "json",
         ]
+        # allowed_tools only skips the permission prompt; this removes tools altogether
+        if stage.get("disallowed_tools"):
+            cmd.extend(["--disallowedTools", tool_list(stage["disallowed_tools"])])
         if stage.get("max_budget_usd"):
             cmd.extend(["--max-budget-usd", str(stage["max_budget_usd"])])
     elif harness == "agy":
+        if stage.get("allowed_tools") or stage.get("disallowed_tools"):
+            log.warning("agy cannot limit tools, so this stage's tool settings are ignored")
         cmd = [
             "agy",
             "-p",
@@ -1360,6 +1370,62 @@ def get_pr_number(branch: str, cwd: Path) -> int | None:
     return None
 
 
+def uncommitted_changes(wt_path: Path) -> list[str]:
+    """Changed files as `git status` lines, such as `?? new.py`."""
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all", "--no-renames", "-z"],
+        cwd=wt_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    # Untracked symlinks are the .env links made by sync_env_files, not agent work
+    return [
+        line
+        for line in status.split("\0")
+        if line and not (line.startswith("?? ") and (wt_path / line[3:]).is_symlink())
+    ]
+
+
+def worktree_state(wt_path: Path) -> tuple[str, str, list[str]]:
+    """The current branch, commit and uncommitted changes."""
+
+    def rev_parse(*args: str) -> str:
+        cmd = ["git", "rev-parse", *args, "HEAD"]
+        return subprocess.run(cmd, cwd=wt_path, check=True, capture_output=True, text=True).stdout.strip()
+
+    return rev_parse("--abbrev-ref"), rev_parse(), uncommitted_changes(wt_path)
+
+
+def undo_review_changes(wt_path: Path, before: tuple[str, str, list[str]]) -> str | None:
+    """Put the worktree back as it was before the review. Returns what changed, or None.
+
+    Without this, a retried review would treat the previous one's changes as part of the code.
+    """
+    after = worktree_state(wt_path)
+    if after == before:
+        return None
+
+    branch, commit, old_changes = before
+    changes = [line for line in after[2] if line not in old_changes]
+    if changes:
+        # A stash, so that nothing is lost
+        paths = [line[3:] for line in changes]
+        stash = ["stash", "push", "--include-untracked", "-m", "Undone review changes"]
+        subprocess.run(["git", "--literal-pathspecs", *stash, "--", *paths], cwd=wt_path, check=True)
+    subprocess.run(["git", "checkout", "-B", branch, commit], cwd=wt_path, check=True)
+
+    details = list(changes[:5])
+    if after[0] != branch:
+        details.append(f"switched to `{after[0]}`")
+    if after[1] != commit:
+        details.append(f"new commit {after[1][:10]}")
+    return (
+        f"the review changed the code, which it must not do ({', '.join(details)}). "
+        "This was undone in the worktree, but check the PR for anything it pushed"
+    )
+
+
 def check_pushed(wt_path: Path, branch: str):
     """Raise ValueError unless the phase branch is checked out, clean and pushed."""
 
@@ -1370,12 +1436,7 @@ def check_pushed(wt_path: Path, branch: str):
     if current != branch:
         raise ValueError(f"the worktree is on `{current}` instead of `{branch}`")
 
-    # Untracked symlinks are the .env links made by sync_env_files, not agent work
-    changes = [
-        line
-        for line in git("status", "--porcelain", "--untracked-files=all", "-z").split("\0")
-        if line and not (line.startswith("?? ") and (wt_path / line[3:]).is_symlink())
-    ]
+    changes = uncommitted_changes(wt_path)
     if changes:
         raise ValueError(f"the agent left uncommitted changes: {', '.join(changes[:5])}")
 
@@ -1580,7 +1641,13 @@ def process_issue(issue: dict):
             if phases:
                 subprocess.run(["git", "checkout", phases[-1]["branch"]], cwd=wt_path, check=True)
 
+        before = worktree_state(wt_path) if is_review else None
         result = run_stage(stage, with_feedback(issue_key, issue_key, status, None), wt_path)
+        if before:
+            problem = undo_review_changes(wt_path, before)
+            if problem:
+                reason = f"{result.reason}; {problem}" if result.reason else problem
+                result = StageResult(False, result.text, reason)
         flagged = False
         if result.ok:
             try:

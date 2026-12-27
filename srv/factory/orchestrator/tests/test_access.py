@@ -1,6 +1,7 @@
 """Who the factory acts as, and what it may reach."""
 
 import json
+import logging
 import sys
 from unittest.mock import Mock
 
@@ -106,3 +107,46 @@ def test_extra_variables_can_be_allowed(monkeypatch, child_env):
 
     assert (env["JAVA_HOME"], env["NVM_DIR"]) == ("/opt/java", "/opt/nvm")
     assert "NOT_SET" not in env
+
+
+# --- Tools per stage ---
+@pytest.fixture
+def command(monkeypatch, worker, tmp_path):
+    """The command a stage launches."""
+
+    def _command(**stage):
+        run_cli = Mock(return_value=(0, "{}", ""))
+        monkeypatch.setattr(worker, "run_cli", run_cli)
+        worker.run_stage({"skill": "/factory-review", "harness": "claude", **stage}, "FAC-1", tmp_path)
+        return run_cli.call_args.args[0]
+
+    return _command
+
+
+def option(cmd, name):
+    return cmd[cmd.index(name) + 1] if name in cmd else None
+
+
+def test_default_tools(command):
+    cmd = command()
+    assert option(cmd, "--allowedTools") == "Bash,Read,Write,Edit,mcp__mcp-atlassian__*"
+    assert "--disallowedTools" not in cmd
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+def test_stage_file_sets_tools(command, as_list):
+    allowed, disallowed = ["Bash(git log *)", "Read"], ["Write", "Edit"]
+    if not as_list:
+        allowed, disallowed = ",".join(allowed), ",".join(disallowed)
+
+    cmd = command(allowed_tools=allowed, disallowed_tools=disallowed)
+
+    assert option(cmd, "--allowedTools") == "Bash(git log *),Read"
+    assert option(cmd, "--disallowedTools") == "Write,Edit"
+
+
+def test_agy_warns_that_it_cannot_limit_tools(command, caplog):
+    with caplog.at_level(logging.WARNING):
+        cmd = command(harness="agy", disallowed_tools=["Write"])
+    assert "--disallowedTools" not in cmd
+    assert "agy cannot limit tools" in caplog.text

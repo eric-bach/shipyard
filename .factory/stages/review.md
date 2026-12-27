@@ -9,6 +9,7 @@ model: claude-fable-5-2
 # fallback_model: gemini-4-neon-high
 max_turns: 40
 timeout: 15m
+disallowed_tools: [Write, Edit, NotebookEdit]
 ---
 
 # Repo-Specific Review Rules

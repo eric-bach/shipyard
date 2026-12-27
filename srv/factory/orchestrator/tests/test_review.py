@@ -2,6 +2,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from test_ci import BRANCH, git  # noqa: F401 (fixture)
 from test_retry import BUILD, issue
 from test_state import add_phases, states, submit_reject
 
@@ -17,6 +18,8 @@ def review(monkeypatch, worker, slack, tmp_path):
     monkeypatch.setattr(worker, "load_stage_config", lambda repo, s: {"Build": BUILD, "Review": REVIEW}.get(s))
     monkeypatch.setattr(worker, "ensure_worktree", lambda repo, key: tmp_path)
     monkeypatch.setattr(worker.subprocess, "run", Mock())  # git checkout of the top branch
+    monkeypatch.setattr(worker, "worktree_state", Mock())
+    monkeypatch.setattr(worker, "undo_review_changes", Mock(return_value=None))
     for name in ("add_label", "remove_label", "add_comment"):
         monkeypatch.setattr(worker, name, Mock())
     monkeypatch.setattr(worker, "transition_issue", Mock(return_value=True))
@@ -141,3 +144,66 @@ def test_new_review_replaces_older_findings(worker, review):
     review("VERDICT: FLAGGED\n- Required: missing test")
     assert "missing test" in build_input(worker)
     assert "race in app.py" not in build_input(worker)
+
+
+# --- Reviews must not change the code ---
+@pytest.fixture
+def review_agent(monkeypatch, worker, git):  # noqa: F811
+    """Runs an agent action between the two worktree checks. Returns the problem found."""
+    for name in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{name}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{name}_EMAIL", "test@example.test")
+    (git.repo / "app.py").write_text("original", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-m", "app")
+    git("push")
+
+    def _run(action):
+        before = worker.worktree_state(git.repo)
+        action()
+        problem = worker.undo_review_changes(git.repo, before)
+        assert worker.worktree_state(git.repo) == before
+        worker.check_pushed(git.repo, BRANCH)
+        return problem
+
+    return _run
+
+
+def test_review_that_changes_nothing_is_accepted(review_agent):
+    assert review_agent(lambda: None) is None
+
+
+def test_uncommitted_review_changes_are_undone_but_recoverable(worker, git, review_agent):  # noqa: F811
+    def edit():
+        (git.repo / "app.py").write_text("changed", encoding="utf-8")
+        (git.repo / "new file.py").write_text("new", encoding="utf-8")
+
+    problem = review_agent(edit)
+
+    assert "app.py" in problem and "new file.py" in problem
+    assert (git.repo / "app.py").read_text(encoding="utf-8") == "original"
+    git("stash", "pop")
+    assert (git.repo / "app.py").read_text(encoding="utf-8") == "changed"
+
+
+def test_review_commit_is_undone(git, review_agent):  # noqa: F811
+    assert "commit" in review_agent(lambda: git("commit", "--allow-empty", "-m", "sneaky"))
+
+
+def test_review_on_another_branch_is_undone(git, review_agent):  # noqa: F811
+    def switch():
+        git("checkout", "-b", "elsewhere")
+        git("commit", "--allow-empty", "-m", "sneaky")
+        (git.repo / "app.py").write_text("changed", encoding="utf-8")
+
+    assert "elsewhere" in review_agent(switch)
+
+
+def test_review_that_changed_the_code_fails(worker, review, buttons):
+    worker.undo_review_changes.return_value = "the review changed the code"
+
+    message = review("VERDICT: PASS")
+
+    assert buttons() == ["factory_retry"]
+    assert "the review changed the code" in message["text"]
+    worker.add_label.assert_not_called()

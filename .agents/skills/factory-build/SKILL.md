@@ -80,11 +80,16 @@ $ARGUMENTS
          --base "<base>" \
          --head "<branch>" \
          --title "[<ISSUE_KEY>] Phase <PHASE_ID>: <title>" \
-         --body "<PR body>"
+         --body-file - <<'FACTORY_EOF'
+       <PR body>
+       FACTORY_EOF
        ```
 
+     - Keep the quotes around `'FACTORY_EOF'`, and put the closing `FACTORY_EOF` at the very start of its own line. Without the quotes, bash runs any text in backticks or `$(...)` as a command. Use the same form for any other text you post to GitHub.
+     - Leave backticks, `$`, and double quotes out of the `--title` value and commit messages, for the same reason.
+
      - Format the PR body to include:
-       - `Part of <ISSUE_KEY> — Phase <PHASE_ID> of <TOTAL_PHASES> (Base: \`<base>\`)`
+       - `Part of <ISSUE_KEY> — Phase <PHASE_ID> of <TOTAL_PHASES> (Base: <base>)`
        - `### User Story` (the phase's `user_story`)
        - `### Acceptance Criteria` (checked `- [x]` list of the phase's `acceptance_criteria`)
        - `### Verification` (exact command run and pass result)
