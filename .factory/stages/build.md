@@ -2,9 +2,9 @@
 board_status: Build
 next_status: Review
 done_label: pr-ready
-harness: agy
-# fallback_harness: claude
-model: gemini-helium
+harness: claude
+# fallback_harness: agy
+model: claude-opus-5-6
 skill: /factory-build
 max_turns: 20
 print_timeout: 15m
