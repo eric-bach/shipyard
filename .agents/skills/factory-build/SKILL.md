@@ -44,7 +44,7 @@ You are running inside an automated, headless software factory inside an isolate
      - **Correctness & completeness:** Confirm every item in this Phase's `acceptance_criteria`, edge cases, and error paths are genuinely handled and tested (not just happy paths).
      - **Simplicity & scope (diff-only):** Scan your Phase changes for concrete complexity signals—deep nesting (flatten with guard clauses), long multi-responsibility functions, duplicated logic, dead code/unused imports, unnecessary wrappers, or out-of-scope edits. Prefer clarity over cleverness/line-count, preserve behavior and error handling (if a simplification breaks a passing test, revert it rather than weakening the test), and skip refactoring if the diff is already clean.
      - If this pass makes changes, commit cleanly (`[<ISSUE_KEY>][P<PHASE_ID>] Refine and simplify implementation`) and re-run the full verification command. Do not re-run checks if no code changed, and keep this to **one** self-review pass.
-   - **Fix cap:** If you remain blocked after 3 fix attempts total, stop, document the exact failure output, and exit with a clear failure summary rather than looping indefinitely.
+   - **Fix cap:** If you remain blocked after 3 fix attempts total, stop, document the exact failure output, and finish with `FACTORY_STATUS: BLOCKED` (see Final output) rather than looping indefinitely. Do not open a new PR for a blocked Phase.
    - **Clean working tree:** Confirm `git status` is clean (no uncommitted changes or stray files) before pushing.
 
 4. **Push, open stacked PR, and link back to Jira:**
@@ -74,3 +74,7 @@ You are running inside an automated, headless software factory inside an isolate
 
 5. **Final output:**
    - End with a plain-text summary containing: `<ISSUE_KEY>`, Phase `<PHASE_ID>/<TOTAL_PHASES>`, the PR URL, commits/files changed, and the exact verification command + pass/fail status.
+   - **Status line:** The very last line of your output must be exactly one of these, as plain text with nothing after it. The orchestrator treats a missing status line as a failed run.
+     - `FACTORY_STATUS: DONE` — every Task and acceptance criterion in this Phase is met, the full verification command exited `0`, and all work is committed and pushed to an open PR.
+     - `FACTORY_STATUS: BLOCKED` — anything above is not true, including any unmet acceptance criterion. Explain what stopped you above the status line.
+     - `FACTORY_STATUS: PLAN_INVALID` — the plan itself cannot work, for example because it relies on something that does not exist or contradicts the spec. State what must change in the plan. Do not improvise a different design.

@@ -42,6 +42,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import worker as worker_module  # noqa: E402
 
+_REAL_RUN = worker_module.subprocess.run
+_REAL_POPEN = worker_module.subprocess.Popen
+
 
 def _blocked(name):
     def fail(*args, **kwargs):
@@ -59,8 +62,16 @@ def worker(monkeypatch, tmp_path):
     monkeypatch.setattr(requests.Session, "request", _blocked("HTTP"))
     monkeypatch.setattr(WebClient, "api_call", _blocked("Slack"))
     monkeypatch.setattr(worker_module.subprocess, "run", _blocked("subprocess"))
+    monkeypatch.setattr(worker_module.subprocess, "Popen", _blocked("subprocess"))
     worker_module.init_db()
     return worker_module
+
+
+@pytest.fixture
+def real_subprocess(monkeypatch, worker):
+    """Allow real local commands, for tests that need git or process handling."""
+    monkeypatch.setattr(worker.subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(worker.subprocess, "run", _REAL_RUN)
 
 
 @pytest.fixture

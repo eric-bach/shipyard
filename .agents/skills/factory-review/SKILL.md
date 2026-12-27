@@ -49,3 +49,6 @@ You are running inside an automated, headless software factory inside an isolate
 5. **Final output:**
    - Start with `VERDICT: PASS` or `VERDICT: FLAGGED`.
    - Follow with concise, severity-labeled bullet points (highest leverage first, with `file:line` and concrete remedies for any `Critical`/`Required` items).
+   - **Status line:** The very last line of your output must be exactly one of these, as plain text with nothing after it. The orchestrator treats a missing status line as a failed run.
+     - `FACTORY_STATUS: DONE` — the review is complete and posted. Use this for both `VERDICT: PASS` and `VERDICT: FLAGGED`.
+     - `FACTORY_STATUS: BLOCKED` — you could not review the full diff or post the result. Explain what stopped you above the status line.

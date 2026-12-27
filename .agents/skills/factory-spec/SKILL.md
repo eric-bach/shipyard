@@ -44,3 +44,6 @@ You are running inside an automated, headless software factory. You are NOT in a
 
 5. **Final output:**
    - End with a plain-text 3–5 line summary containing: `<ISSUE_KEY>`, the `<FEATURE_DIR>/spec.md` path, key assumptions made (if any), and confirmation that the spec comment was posted to Jira.
+   - **Status line:** The very last line of your output must be exactly one of these, as plain text with nothing after it. The orchestrator treats a missing status line as a failed run.
+     - `FACTORY_STATUS: DONE` — `<FEATURE_DIR>/spec.md` is complete, committed, and posted to Jira.
+     - `FACTORY_STATUS: BLOCKED` — you could not finish any of those, for example because the Jira issue could not be read. Explain what stopped you above the status line.

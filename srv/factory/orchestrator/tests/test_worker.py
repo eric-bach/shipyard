@@ -1,5 +1,12 @@
+import json
+import os
+import sys
+import time
+
 import pytest
 import requests
+
+DONE = json.dumps({"result": "All good\nFACTORY_STATUS: DONE"})
 
 
 # --- Test isolation ---
@@ -75,13 +82,18 @@ def launch(monkeypatch, worker, tmp_path):
         calls = []
         codes = iter(exit_codes)
 
-        def fake_run(cmd, **kwargs):
-            calls.append((cmd, kwargs["timeout"]))
-            return worker.subprocess.CompletedProcess(cmd, next(codes), "{}", "")
+        def fake_cli(cmd, cwd, timeout):
+            calls.append((cmd, timeout))
+            code = next(codes)
+            if code == "timeout":
+                raise worker.subprocess.TimeoutExpired(cmd, timeout)
+            if isinstance(code, str):
+                return 0, code, ""
+            return code, DONE, ""
 
-        monkeypatch.setattr(worker.subprocess, "run", fake_run)
-        rc, _, _ = worker.run_stage({"skill": "/factory-spec", "harness": "claude", **stage}, "FAC-1", tmp_path)
-        return rc, calls
+        monkeypatch.setattr(worker, "run_cli", fake_cli)
+        result = worker.run_stage({"skill": "/factory-spec", "harness": "claude", **stage}, "FAC-1", tmp_path)
+        return result, calls
 
     return _launch
 
@@ -91,14 +103,14 @@ def flag(cmd, name):
 
 
 def test_failure_without_fallback_is_not_retried(launch):
-    rc, calls = launch({"harness": "claude", "model": "claude-x"}, [1])
-    assert rc == 1
+    result, calls = launch({"harness": "claude", "model": "claude-x"}, [1])
+    assert not result.ok
     assert [cmd[0] for cmd, _ in calls] == ["claude"]
 
 
 def test_success_does_not_use_fallback(launch):
-    rc, calls = launch({"fallback_harness": "agy"}, [0])
-    assert rc == 0
+    result, calls = launch({"fallback_harness": "agy"}, [0])
+    assert result.ok
     assert [cmd[0] for cmd, _ in calls] == ["claude"]
 
 
@@ -107,8 +119,8 @@ def test_fallback_never_gets_primary_model(launch, fallback_model):
     stage = {"model": "claude-x", "fallback_harness": "agy"}
     if fallback_model:
         stage["fallback_model"] = fallback_model
-    rc, calls = launch(stage, [1, 0])
-    assert rc == 0
+    result, calls = launch(stage, [1, 0])
+    assert result.ok
     assert [cmd[0] for cmd, _ in calls] == ["claude", "agy"]
     assert flag(calls[0][0], "--model") == "claude-x"
     assert flag(calls[1][0], "--model") == fallback_model
@@ -149,7 +161,8 @@ def test_process_issue_failure_runs_once(monkeypatch, worker, slack, tmp_path):
     monkeypatch.setattr(worker, "ensure_worktree", lambda repo, key: tmp_path)
     harnesses = []
     monkeypatch.setattr(
-        worker, "run_harness", lambda harness, *args: harnesses.append(harness) or (1, "", "boom")
+        worker, "run_harness", lambda harness, *args: harnesses.append(harness)
+        or worker.StageResult(False, "boom", "claude broke", harness_error=True)
     )
 
     worker.process_issue(
@@ -167,7 +180,7 @@ def test_phase_build_failure_runs_once(monkeypatch, worker, slack, tmp_path):
 
     def fake_harness(harness, skill, skill_args, stage, cwd):
         calls.append((harness, skill_args))
-        return 1, "", "boom"
+        return worker.StageResult(False, "boom", "claude broke", harness_error=True)
 
     monkeypatch.setattr(worker, "run_harness", fake_harness)
     stage = {"harness": "claude", "skill": "/factory-build", "next_status": "Review"}
@@ -210,6 +223,95 @@ def test_run_stage_rejects_missing_harness(launch):
 
 
 def test_missing_model_uses_cli_default(launch):
-    rc, calls = launch({}, [0])
-    assert rc == 0
+    result, calls = launch({}, [0])
+    assert result.ok
     assert "--model" not in calls[0][0]
+
+
+# --- Stage outcomes ---
+def reply(text, **extra):
+    return json.dumps({"result": text, **extra})
+
+
+@pytest.mark.parametrize("last_line", ["FACTORY_STATUS: DONE", "**FACTORY_STATUS: DONE**", "`FACTORY_STATUS: DONE`\n"])
+def test_done_status_succeeds(worker, last_line):
+    result = worker.parse_result("claude", 0, reply(f"Summary\n{last_line}"), "")
+    assert (result.ok, result.text) == (True, "Summary")
+
+
+@pytest.mark.parametrize(
+    "rc, out, reason, harness_error",
+    [
+        (0, reply("Stuck\nFACTORY_STATUS: BLOCKED"), "reported `BLOCKED`", False),
+        (0, reply("Bad plan\nFACTORY_STATUS: PLAN_INVALID"), "reported `PLAN_INVALID`", False),
+        (0, reply("Looks fine to me"), "did not report", False),
+        (0, reply("FACTORY_STATUS: DONE\nOne more thing"), "did not report", False),
+        (0, reply("I will not say FACTORY_STATUS: DONE"), "did not report", False),
+        (0, reply(""), "did not report", False),
+        (0, "not json", "unreadable output", True),
+        (0, "[1]", "unreadable output", True),
+        (1, "", "exited with code 1", True),
+        (1, DONE, "exit code 1", True),
+        (0, reply("Login failed", is_error=True, subtype="success"), "reported an error", True),
+        (1, json.dumps({"subtype": "error_max_turns", "is_error": True}), "`max_turns` limit", True),
+    ],
+)
+def test_other_outcomes_fail_with_reason(worker, rc, out, reason, harness_error):
+    result = worker.parse_result("claude", rc, out, "")
+    assert not result.ok
+    assert reason in result.reason
+    assert result.harness_error is harness_error
+
+
+def test_timeout_is_reported(launch):
+    result, _ = launch({"timeout": "30m"}, ["timeout"])
+    assert not result.ok
+    assert "timed out after 31 minutes" in result.reason
+
+
+@pytest.mark.parametrize(
+    "outcome, harnesses",
+    [
+        ("timeout", ["claude", "agy"]),
+        (reply("FACTORY_STATUS: BLOCKED"), ["claude"]),
+        (reply("no status"), ["claude"]),
+    ],
+)
+def test_fallback_only_runs_on_harness_errors(launch, outcome, harnesses):
+    _, calls = launch({"fallback_harness": "agy"}, [outcome, 0])
+    assert [cmd[0] for cmd, _ in calls] == harnesses
+
+
+def test_blocked_stage_gets_no_label_or_approve_button(monkeypatch, worker, slack, tmp_path):
+    stage = {"harness": "claude", "skill": "/factory-spec", "next_status": "Plan", "done_label": "spec-ready"}
+    monkeypatch.setattr(worker, "sync_base_repo", lambda repo: None)
+    monkeypatch.setattr(worker, "load_stage_config", lambda repo, status: stage)
+    monkeypatch.setattr(worker, "ensure_worktree", lambda repo, key: tmp_path)
+    monkeypatch.setattr(worker, "run_cli", lambda *args: (0, reply("No ticket\nFACTORY_STATUS: BLOCKED"), ""))
+
+    # add_label is not faked: calling it would hit the blocked HTTP layer
+    worker.process_issue(
+        {"key": "FAC-1", "fields": {"status": {"name": "Spec"}, "summary": "Thing", "labels": []}}
+    )
+
+    slack.assert_called_once()
+    message = slack.call_args.kwargs
+    assert "blocks" not in message
+    assert "`BLOCKED`" in message["text"] and "No ticket" in message["text"]
+
+
+def test_run_cli_returns_output(worker, real_subprocess, tmp_path):
+    code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+    rc, out, err = worker.run_cli([sys.executable, "-c", code], tmp_path, 30)
+    assert (rc, out.strip(), err.strip()) == (3, "out", "err")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_timeout_kills_child_processes(worker, real_subprocess, tmp_path):
+    marker = tmp_path / "child-survived"
+    child = f"import time; time.sleep(3); open({str(marker)!r}, 'w').close()"
+    parent = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(30)"
+    with pytest.raises(worker.subprocess.TimeoutExpired):
+        worker.run_cli([sys.executable, "-c", parent], tmp_path, 1)
+    time.sleep(3)
+    assert not marker.exists()

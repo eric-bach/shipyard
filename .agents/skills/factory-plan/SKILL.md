@@ -79,3 +79,6 @@ You are running inside an automated, headless software factory. You are NOT in a
 
 7. **Final output:**
    - End with a plain-text 3–5 line summary containing: `<ISSUE_KEY>`, `<FEATURE_DIR>`, total number of Phases and Tasks, files to be touched, test command(s) to be run, and confirmation that the plan comment was posted to Jira.
+   - **Status line:** The very last line of your output must be exactly one of these, as plain text with nothing after it. The orchestrator treats a missing status line as a failed run.
+     - `FACTORY_STATUS: DONE` — `<FEATURE_DIR>/plan.md` and `<FEATURE_DIR>/stack.json` are complete, committed, and the plan is posted to Jira.
+     - `FACTORY_STATUS: BLOCKED` — you could not finish any of those, for example because `spec.md` is missing or contradicts itself. Explain what stopped you above the status line.

@@ -2,10 +2,12 @@ import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import requests
@@ -436,18 +438,75 @@ def resolve_feature_dir(wt_path: Path, issue_key: str, summary: str = "") -> Pat
     return feature_dir
 
 
+def require_committed(wt_path: Path, path: Path):
+    """Raise ValueError unless the file exists and its current content is committed."""
+    rel = path.relative_to(wt_path).as_posix()
+    if not path.is_file():
+        raise ValueError(f"`{rel}` was not created")
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args, "--", rel], cwd=wt_path, check=True, capture_output=True, text=True
+        ).stdout
+
+    if not git("ls-tree", "HEAD") or git("status", "--porcelain"):
+        raise ValueError(f"`{rel}` is not committed")
+
+
+def load_stack(stack_file: Path, issue_key: str) -> list[dict]:
+    """Return the phases in stack.json, or raise ValueError if they break the Plan contract."""
+    if not stack_file.is_file():
+        raise ValueError(f"`{stack_file.name}` is missing. Re-run the Plan stage")
+    try:
+        stack = json.loads(stack_file.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"`{stack_file.name}` is not valid JSON: {exc}") from exc
+
+    phases = stack.get("phases") if isinstance(stack, dict) else None
+    if not isinstance(phases, list) or not phases:
+        raise ValueError(f"`{stack_file.name}` has no phases")
+
+    def is_text(value) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    base = "main"
+    for number, phase in enumerate(phases, start=1):
+        where = f"`{stack_file.name}` phase {number}"
+        if not isinstance(phase, dict):
+            raise ValueError(f"{where} is not an object")
+        branch = f"factory/{issue_key.lower()}-p{number}"
+        for key, expected in (("id", number), ("branch", branch), ("base", base)):
+            if phase.get(key) != expected:
+                raise ValueError(f"{where}: `{key}` must be {expected!r}, not {phase.get(key)!r}")
+        for key in ("title", "user_story"):
+            if not is_text(phase.get(key)):
+                raise ValueError(f"{where}: `{key}` is empty")
+        for key in ("acceptance_criteria", "tasks"):
+            items = phase.get(key)
+            if not isinstance(items, list) or not items or not all(is_text(i) for i in items):
+                raise ValueError(f"{where}: `{key}` must be a list of non-empty text")
+        base = branch
+    return phases
+
+
+def check_artifacts(skill: str, wt_path: Path, issue_key: str):
+    """Raise ValueError if a finished Spec or Plan stage did not leave the files it must."""
+    feature_dir = resolve_feature_dir(wt_path, issue_key)
+    if skill == "factory-spec":
+        require_committed(wt_path, feature_dir / "spec.md")
+    elif skill == "factory-plan":
+        require_committed(wt_path, feature_dir / "plan.md")
+        require_committed(wt_path, feature_dir / "stack.json")
+        load_stack(feature_dir / "stack.json", issue_key)
+
+
 def seed_phases_from_stack(issue_key: str, project_key: str, wt_path: Path) -> list[dict]:
     existing = get_phases(issue_key)
     if existing:
         return existing
 
-    feature_dir = resolve_feature_dir(wt_path, issue_key)
-    stack_file = feature_dir / "stack.json"
-    if not stack_file.exists():
-        return []
-
-    stack = json.loads(stack_file.read_text(encoding="utf-8"))
-    for p in stack.get("phases", []):
+    stack_file = resolve_feature_dir(wt_path, issue_key) / "stack.json"
+    for p in load_stack(stack_file, issue_key):
         subtask_key = create_subtask(
             parent_key=issue_key,
             project_key=project_key,
@@ -475,7 +534,41 @@ def parse_timeout_seconds(val: str, default: int = 900) -> int:
     return amount * {"s": 1, "m": 60, "h": 3600}[unit]
 
 
-def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path):
+@dataclass
+class StageResult:
+    ok: bool
+    text: str
+    reason: str = ""
+    # True when the CLI itself failed, rather than the agent reporting a problem
+    harness_error: bool = False
+
+
+def run_cli(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
+    """Run a CLI in its own process group, so a timeout also kills anything it started."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait()
+        raise
+    return proc.returncode, out, err
+
+
+def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path) -> StageResult:
     prompt = f"{skill} {issue_key}"
     model = stage.get("model")
     # `print_timeout` is the older name for `timeout`
@@ -514,11 +607,48 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
 
     log.info("Running [%s | model=%s] in %s: %s", harness, model or "default", cwd, prompt)
     proc_timeout = parse_timeout_seconds(timeout, default=600) + 60
-    proc = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=proc_timeout)
+    try:
+        rc, out, err = run_cli(cmd, cwd, proc_timeout)
+    except subprocess.TimeoutExpired:
+        log.error("%s timed out after %ss: %s", harness, proc_timeout, prompt)
+        return StageResult(False, "", f"{harness} timed out after {proc_timeout // 60} minutes", harness_error=True)
 
-    if proc.returncode != 0:
-        log.error("Harness stderr: %s", proc.stderr)
-    return proc.returncode, proc.stdout, proc.stderr
+    if rc != 0:
+        log.error("Harness stderr: %s", err)
+    return parse_result(harness, rc, out, err)
+
+
+STATUS_LINE = re.compile(r"FACTORY_STATUS:\s*(DONE|BLOCKED|PLAN_INVALID)")
+LIMIT_ERRORS = {
+    "error_max_turns": "hit the `max_turns` limit",
+    "error_max_budget_usd": "hit the `max_budget_usd` limit",
+}
+
+
+def parse_result(harness: str, rc: int, out: str, err: str) -> StageResult:
+    """Succeed only if the CLI exited cleanly and the agent's last line says DONE."""
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
+        reason = f"{harness} exited with code {rc}" if rc != 0 else f"{harness} returned unreadable output"
+        return StageResult(False, (out or err).strip(), reason, harness_error=True)
+
+    text = str(data.get("result") or data.get("response") or "").strip()
+    if rc != 0 or data.get("is_error"):
+        limit = LIMIT_ERRORS.get(data.get("subtype"))
+        reason = f"{harness} {limit}" if limit else f"{harness} reported an error (exit code {rc})"
+        return StageResult(False, text or err.strip(), reason, harness_error=True)
+
+    body, _, last_line = text.rpartition("\n")
+    match = STATUS_LINE.fullmatch(last_line.strip(" *`"))
+    if not match:
+        return StageResult(False, text, "the agent did not report a `FACTORY_STATUS`")
+    status = match.group(1)
+    if status != "DONE":
+        return StageResult(False, body.strip(), f"the agent reported `{status}`")
+    return StageResult(True, body.strip())
 
 
 def check_harness_config(stage: dict):
@@ -535,31 +665,31 @@ def check_harness_config(stage: dict):
             raise ValueError(f"Unsupported `{key}: {value}` in {where}. Use one of: {supported}")
 
 
-def run_stage(stage: dict, skill_args: str, cwd: Path):
-    """Run the stage's harness, then its fallback only if one is configured."""
+def run_stage(stage: dict, skill_args: str, cwd: Path) -> StageResult:
+    """Run the stage's harness, then its fallback if that CLI failed and one is configured."""
     check_harness_config(stage)
     harness = stage["harness"]
-    rc, out, err = run_harness(harness, stage["skill"], skill_args, stage, cwd)
+    result = run_harness(harness, stage["skill"], skill_args, stage, cwd)
 
     fallback = stage.get("fallback_harness")
-    if rc != 0 and fallback and fallback != harness:
-        log.warning("%s failed (rc=%s) for %s; falling back to %s", harness, rc, skill_args, fallback)
+    if result.harness_error and fallback and fallback != harness:
+        log.warning("%s for %s; falling back to %s", result.reason, skill_args, fallback)
         # Model IDs are harness-specific, so never pass the primary model to the fallback
         fallback_stage = {**stage, "model": stage.get("fallback_model")}
-        rc, out, err = run_harness(fallback, stage["skill"], skill_args, fallback_stage, cwd)
+        result = run_harness(fallback, stage["skill"], skill_args, fallback_stage, cwd)
 
-    return rc, out, err
-
-
-def extract_summary(stdout: str, stderr: str) -> str:
-    try:
-        data = json.loads(stdout)
-        return data.get("result") or data.get("response") or stdout[:1500]
-    except json.JSONDecodeError:
-        return (stdout or stderr)[:1500]
+    return result
 
 
 # --- Slack Notifications ---
+def post_failure(label: str, status: str, result: StageResult):
+    output = f"\n```{result.text[:2500]}```" if result.text else ""
+    app.client.chat_postMessage(
+        channel=SLACK_CHANNEL_ID,
+        text=f":rotating_light: *{label}* failed in `{status}`: {result.reason}{output}",
+    )
+
+
 def post_review_card(
     issue_key: str,
     summary: str,
@@ -737,12 +867,28 @@ def handle_approve(ack, body, respond):
     status = data["status"]
     done_label = data.get("done_label")
 
+    # Later phases build on this one, so do not approve it while its CI is failing
+    try:
+        phase = next(p for p in get_phases(issue_key) if p["phase_id"] == phase_id)
+        checks = get_ci_checks(phase["pr_number"], WORKTREES_DIR / issue_key)
+        problem = ci_approval_problem(checks)
+    except Exception as exc:
+        log.exception("Could not read CI status for %s Phase %s", issue_key, phase_id)
+        problem = f"could not read CI status: `{exc}`"
+    if problem:
+        respond(
+            f":warning: {issue_link} *Phase {phase_id}/{total_phases}* not approved. {problem}",
+            replace_original=False,
+        )
+        return
+    ci_note = "" if checks else " _No CI checks found, so this was not independently verified._"
+
     update_phase(issue_key, phase_id, "approved")
     if subtask_key:
         transition_issue(subtask_key, "Done")
 
     if phase_id < total_phases:
-        respond(f":white_check_mark: {issue_link} *Phase {phase_id}/{total_phases}* approved. Starting Phase {phase_id + 1}...")
+        respond(f":white_check_mark: {issue_link} *Phase {phase_id}/{total_phases}* approved. Starting Phase {phase_id + 1}...{ci_note}")
 
         def _start_next_phase():
             repo_path = REPOS_DIR / repo_name
@@ -759,9 +905,9 @@ def handle_approve(ack, body, respond):
             add_label(issue_key, done_label)
         set_run_state(issue_key, status, "done")
         if transition_issue(issue_key, target):
-            respond(f":white_check_mark: {issue_link} final phase approved and moved to `{target}`.")
+            respond(f":white_check_mark: {issue_link} final phase approved and moved to `{target}`.{ci_note}")
         else:
-            respond(f":warning: Final phase approved, but failed to move {issue_link} to `{target}`.")
+            respond(f":warning: Final phase approved, but failed to move {issue_link} to `{target}`.{ci_note}")
 
 
 @app.action("factory_reject")
@@ -904,6 +1050,58 @@ def get_pr_number(branch: str, cwd: Path) -> int | None:
     return None
 
 
+def check_pushed(wt_path: Path, branch: str):
+    """Raise ValueError unless the phase branch is checked out, clean and pushed."""
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=wt_path, check=True, capture_output=True, text=True).stdout
+
+    current = git("rev-parse", "--abbrev-ref", "HEAD").strip()
+    if current != branch:
+        raise ValueError(f"the worktree is on `{current}` instead of `{branch}`")
+
+    # Untracked symlinks are the .env links made by sync_env_files, not agent work
+    changes = [
+        line
+        for line in git("status", "--porcelain", "--untracked-files=all", "-z").split("\0")
+        if line and not (line.startswith("?? ") and (wt_path / line[3:]).is_symlink())
+    ]
+    if changes:
+        raise ValueError(f"the agent left uncommitted changes: {', '.join(changes[:5])}")
+
+    subprocess.run(["git", "fetch", "origin", branch], cwd=wt_path, check=True, capture_output=True)
+    if git("rev-parse", "HEAD") != git("rev-parse", "FETCH_HEAD"):
+        raise ValueError(f"`{branch}` does not match `origin/{branch}`")
+
+
+def get_ci_checks(pr_number: int, cwd: Path) -> list[dict]:
+    """Return the PR's checks as {name, bucket}. An empty list means it has none."""
+    proc = subprocess.run(
+        ["gh", "pr", "checks", str(pr_number), "--json", "name,bucket"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    # gh can exit non-zero for failed or pending checks, so rely on the output instead
+    if proc.stdout.strip():
+        return json.loads(proc.stdout)
+    if "no checks reported" in proc.stderr:
+        return []
+    raise RuntimeError(proc.stderr.strip() or f"gh exited with code {proc.returncode}")
+
+
+def ci_approval_problem(checks: list[dict]) -> str | None:
+    """Explain why these checks block approval, or return None if they do not."""
+    failed = [c["name"] for c in checks if c["bucket"] in ("fail", "cancel")]
+    pending = [c["name"] for c in checks if c["bucket"] == "pending"]
+    if failed:
+        return f"CI failed: {', '.join(failed)}"
+    if pending:
+        return f"CI is still running: {', '.join(pending)}. Try again when it finishes"
+    return None
+
+
 def link_pr_stack(issue_key: str, wt_path: Path):
     pr_nums = [str(p["pr_number"]) for p in get_phases(issue_key) if p.get("pr_number")]
     if len(pr_nums) >= 2:
@@ -947,18 +1145,26 @@ def run_phase_build(
     update_phase(issue_key, phase_id, "running")
     try:
         checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
-        rc, out, err = run_stage(stage, f"{issue_key} --phase {phase_id}", wt_path)
-        output_text = extract_summary(out, err)
-        if rc == 0:
+        result = run_stage(stage, f"{issue_key} --phase {phase_id}", wt_path)
+        if result.ok:
             pr_number = get_pr_number(phase["branch"], wt_path)
             if not pr_number:
                 update_phase(issue_key, phase_id, "failed")
                 app.client.chat_postMessage(
                     channel=SLACK_CHANNEL_ID,
-                    text=f":rotating_light: *{issue_key} (Phase {phase_id}/{total_phases})* exited without opening a PR:\n```{output_text[:2500]}```",
+                    text=f":rotating_light: *{issue_key} (Phase {phase_id}/{total_phases})* exited without opening a PR:\n```{result.text[:2500]}```",
                 )
                 return
-            
+
+            try:
+                check_pushed(wt_path, phase["branch"])
+            except ValueError as exc:
+                update_phase(issue_key, phase_id, "failed", pr_number=pr_number)
+                post_failure(
+                    f"{issue_key} (Phase {phase_id}/{total_phases})", status, StageResult(False, result.text, str(exc))
+                )
+                return
+
             update_phase(issue_key, phase_id, "awaiting_review", pr_number=pr_number)
             link_pr_stack(issue_key, wt_path)
             if phase.get("subtask_key"):
@@ -973,14 +1179,11 @@ def run_phase_build(
                 phase=phase,
                 total_phases=total_phases,
                 pr_number=pr_number,
-                output=output_text,
+                output=result.text,
             )
         else:
             update_phase(issue_key, phase_id, "failed")
-            app.client.chat_postMessage(
-                channel=SLACK_CHANNEL_ID,
-                text=f":rotating_light: *{issue_key} (Phase {phase_id}/{total_phases})* failed in `{status}`:\n```{output_text[:2500]}```",
-            )
+            post_failure(f"{issue_key} (Phase {phase_id}/{total_phases})", status, result)
     except Exception as exc:
         log.exception("Error processing %s Phase %s", issue_key, phase_id)
         update_phase(issue_key, phase_id, "failed")
@@ -1021,27 +1224,32 @@ def process_issue(issue: dict):
         wt_path = ensure_worktree(repo_path, issue_key)
         resolve_feature_dir(wt_path, issue_key, summary)
 
-        # Phased build path (when stack.json exists)
-        if stage.get("skill", "").lstrip("/") == "factory-build":
+        skill = stage["skill"].lstrip("/")
+
+        # Build runs one phase at a time from stack.json
+        if skill == "factory-build":
             phases = seed_phases_from_stack(issue_key, project_key, wt_path)
-            if phases:
-                next_phase = next((p for p in phases if p["state"] == "pending"), None)
-                if next_phase:
-                    run_phase_build(
-                        issue_key, summary, status, stage, repo_name, wt_path, next_phase, len(phases)
-                    )
-                return
+            next_phase = next((p for p in phases if p["state"] == "pending"), None)
+            if next_phase:
+                run_phase_build(
+                    issue_key, summary, status, stage, repo_name, wt_path, next_phase, len(phases)
+                )
+            return
 
         # Review stage: check out the top phase branch so diff covers the entire stack
-        is_review = stage.get("skill", "").lstrip("/") == "factory-review"
+        is_review = skill == "factory-review"
         if is_review:
             phases = get_phases(issue_key)
             if phases:
                 subprocess.run(["git", "checkout", phases[-1]["branch"]], cwd=wt_path, check=True)
 
-        rc, out, err = run_stage(stage, issue_key, wt_path)
-        output_text = extract_summary(out, err)
-        if rc == 0:
+        result = run_stage(stage, issue_key, wt_path)
+        if result.ok:
+            try:
+                check_artifacts(skill, wt_path, issue_key)
+            except ValueError as exc:
+                result = StageResult(False, result.text, str(exc))
+        if result.ok:
             if done_label:
                 add_label(issue_key, done_label)
             set_run_state(issue_key, status, "done")
@@ -1052,16 +1260,13 @@ def process_issue(issue: dict):
                 stage["next_status"],
                 done_label,
                 stage.get("model", "default"),
-                output_text,
+                result.text,
                 merge_stack=is_review,
                 repo_name=repo_name,
             )
         else:
             set_run_state(issue_key, status, "failed")
-            app.client.chat_postMessage(
-                channel=SLACK_CHANNEL_ID,
-                text=f":rotating_light: *{issue_key}* failed in `{status}`:\n```{output_text[:2500]}```",
-            )
+            post_failure(issue_key, status, result)
     except Exception as exc:
         log.exception("Error processing %s", issue_key)
         set_run_state(issue_key, status, "failed")
