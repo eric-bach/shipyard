@@ -59,7 +59,7 @@ def test_env_symlink_from_worker_is_ignored(worker, git, tmp_path):
     worker.check_pushed(git.repo, BRANCH)
 
 
-def test_unpushed_build_fails_the_phase(monkeypatch, worker, slack, tmp_path):
+def test_unpushed_build_fails_the_phase(monkeypatch, worker, slack, buttons, tmp_path):
     worker.insert_phase("FAC-1", 1, "FAC-2", "API", BRANCH, "main")
     monkeypatch.setattr(worker, "checkout_phase_branch", lambda *args: None)
     monkeypatch.setattr(worker, "run_stage", lambda *args: worker.StageResult(True, "Built it"))
@@ -70,8 +70,8 @@ def test_unpushed_build_fails_the_phase(monkeypatch, worker, slack, tmp_path):
     worker.run_phase_build("FAC-1", "Thing", "Build", {}, "sandbox", tmp_path, phase, 1)
 
     assert worker.get_phases("FAC-1")[0]["state"] == "failed"
-    message = slack.call_args.kwargs
-    assert "blocks" not in message and "not pushed" in message["text"]
+    assert buttons() == ["factory_retry"]
+    assert "not pushed" in slack.call_args.kwargs["text"]
 
 
 # --- Reading CI status ---

@@ -44,6 +44,7 @@ POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
 
 app = App(token=SLACK_BOT_TOKEN)
 db_lock = threading.Lock()
+_repo_locks: dict[str, threading.Lock] = {}
 
 
 # --- SQLite State ---
@@ -95,7 +96,53 @@ def is_already_handled(issue_key: str, status: str) -> bool:
         row = conn.execute(
             "SELECT status, state FROM runs WHERE issue_key = ?", (issue_key,)
         ).fetchone()
-        return row is not None and row[0] == status and row[1] in ("running", "done", "failed")
+        return row is not None and row[0] == status and row[1] in ("running", "done", "failed", "merging")
+
+
+def claim_run(issue_key: str, status: str) -> bool:
+    """Mark this stage as running. Only one caller can win, until the run is released."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO runs (issue_key, status, state, updated_at)
+            VALUES (?, ?, 'running', CURRENT_TIMESTAMP)
+            ON CONFLICT(issue_key) DO UPDATE SET
+                status = excluded.status,
+                state = excluded.state,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE runs.status != excluded.status
+            """,
+            (issue_key, status),
+        )
+        return cur.rowcount == 1
+
+
+def move_run(issue_key: str, status: str, from_state: str, to_state: str) -> bool:
+    """Change the run's state only if it is still in from_state."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            UPDATE runs SET state = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE issue_key = ? AND status = ? AND state = ?
+            """,
+            (to_state, issue_key, status, from_state),
+        )
+        return cur.rowcount == 1
+
+
+def release_run(issue_key: str, status: str, from_state: str) -> bool:
+    """Forget the run so the poller starts it again, only if it is still in from_state."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "DELETE FROM runs WHERE issue_key = ? AND status = ? AND state = ?",
+            (issue_key, status, from_state),
+        )
+        return cur.rowcount == 1
+
+
+def get_run(issue_key: str) -> tuple[str, str] | None:
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        return conn.execute("SELECT status, state FROM runs WHERE issue_key = ?", (issue_key,)).fetchone()
 
 
 def set_run_state(issue_key: str, status: str, state: str):
@@ -111,11 +158,6 @@ def set_run_state(issue_key: str, status: str, state: str):
             """,
             (issue_key, status, state),
         )
-
-
-def clear_run_state(issue_key: str):
-    with db_lock, sqlite3.connect(DB_PATH) as conn:
-        conn.execute("DELETE FROM runs WHERE issue_key = ?", (issue_key,))
 
 
 def get_phases(issue_key: str) -> list[dict]:
@@ -160,6 +202,29 @@ def update_phase(issue_key: str, phase_id: int, state: str, pr_number: int | Non
                 """,
                 (state, issue_key, phase_id),
             )
+
+
+def claim_phase(issue_key: str, phase_id: int, from_state: str, to_state: str) -> bool:
+    """Change the phase's state only if it is still in from_state."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            """
+            UPDATE phase_runs SET state = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE issue_key = ? AND phase_id = ? AND state = ?
+            """,
+            (to_state, issue_key, phase_id, from_state),
+        )
+        return cur.rowcount == 1
+
+
+def first_unfinished_phase(phases: list[dict]) -> dict | None:
+    return next((p for p in phases if p["state"] not in ("approved", "merged")), None)
+
+
+def next_runnable_phase(phases: list[dict]) -> dict | None:
+    """The first unfinished phase, if it is ready to start. Later phases never jump ahead of it."""
+    phase = first_unfinished_phase(phases)
+    return phase if phase and phase["state"] == "pending" else None
 
 
 # --- Jira Helpers ---
@@ -306,9 +371,18 @@ ENV_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "dist", ".next"}
 ENV_SKIP_SUFFIXES = (".example", ".sample", ".template")
 
 
+GIT_FETCH_TIMEOUT = 300
+
+
+def repo_lock(repo_path: Path) -> threading.Lock:
+    """Worktrees share one .git directory, so git commands on the same repo take turns."""
+    return _repo_locks.setdefault(str(repo_path), threading.Lock())
+
+
 def sync_base_repo(repo_path: Path):
-    subprocess.run(["git", "fetch", "origin"], cwd=repo_path, check=True)
-    subprocess.run(["git", "merge", "--ff-only", "origin/main"], cwd=repo_path, check=True)
+    with repo_lock(repo_path):
+        subprocess.run(["git", "fetch", "origin"], cwd=repo_path, check=True, timeout=GIT_FETCH_TIMEOUT)
+        subprocess.run(["git", "merge", "--ff-only", "origin/main"], cwd=repo_path, check=True)
 
 
 def load_stage_config(repo_path: Path, board_status: str) -> dict | None:
@@ -334,7 +408,7 @@ def ensure_worktree(repo_path: Path, issue_key: str) -> Path:
     branch = f"factory/{issue_key.lower()}"
 
     # Always refresh origin/main so Build and Review see the latest main
-    subprocess.run(["git", "fetch", "origin"], cwd=repo_path, check=True)
+    subprocess.run(["git", "fetch", "origin"], cwd=repo_path, check=True, timeout=GIT_FETCH_TIMEOUT)
 
     if wt_path.exists():
         sync_env_files(repo_path, wt_path)
@@ -377,7 +451,7 @@ def sync_env_files(repo_path: Path, wt_path: Path):
 
 def checkout_phase_branch(wt_path: Path, feature_key: str, phase_id: int, branch: str, base_branch: str):
     feature_branch = f"factory/{feature_key.lower()}"
-    subprocess.run(["git", "fetch", "origin"], cwd=wt_path, check=True)
+    subprocess.run(["git", "fetch", "origin"], cwd=wt_path, check=True, timeout=GIT_FETCH_TIMEOUT)
 
     exists = subprocess.run(
         ["git", "show-ref", "--verify", f"refs/heads/{branch}"],
@@ -501,12 +575,12 @@ def check_artifacts(skill: str, wt_path: Path, issue_key: str):
 
 
 def seed_phases_from_stack(issue_key: str, project_key: str, wt_path: Path) -> list[dict]:
-    existing = get_phases(issue_key)
-    if existing:
-        return existing
-
+    # Skip phases already created, so a retry can finish a list that Jira interrupted
+    existing = {p["phase_id"] for p in get_phases(issue_key)}
     stack_file = resolve_feature_dir(wt_path, issue_key) / "stack.json"
     for p in load_stack(stack_file, issue_key):
+        if p["id"] in existing:
+            continue
         subtask_key = create_subtask(
             parent_key=issue_key,
             project_key=project_key,
@@ -682,11 +756,29 @@ def run_stage(stage: dict, skill_args: str, cwd: Path) -> StageResult:
 
 
 # --- Slack Notifications ---
-def post_failure(label: str, status: str, result: StageResult):
-    output = f"\n```{result.text[:2500]}```" if result.text else ""
+def post_failure(issue_key: str, status: str, result: StageResult, phase_id: int | None = None):
+    """Report a failed stage or phase, with a Retry button."""
+    label = f"{issue_key} (Phase {phase_id})" if phase_id else issue_key
+    output = f"\n```{result.text[:2200]}```" if result.text else ""
+    text = f":rotating_light: *{label}* failed in `{status}`: {result.reason[:500]}{output}"
+    retry = {"issue_key": issue_key, "status": status, "phase_id": phase_id}
+    post_with_button(text, "Retry", "factory_retry", json.dumps(retry))
+
+
+def post_with_button(text: str, label: str, action_id: str, value: str):
+    button = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": label},
+        "action_id": action_id,
+        "value": value,
+    }
     app.client.chat_postMessage(
         channel=SLACK_CHANNEL_ID,
-        text=f":rotating_light: *{label}* failed in `{status}`: {result.reason}{output}",
+        text=text,
+        blocks=[
+            {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+            {"type": "actions", "elements": [button]},
+        ],
     )
 
 
@@ -817,6 +909,10 @@ def post_phase_review_card(
     )
 
 
+def out_of_date(issue_link: str) -> str:
+    return f":information_source: {issue_link}: this message is out of date, so nothing was changed."
+
+
 @app.action("factory_approve")
 def handle_approve(ack, body, respond):
     ack()
@@ -828,6 +924,9 @@ def handle_approve(ack, body, respond):
 
     # 1. Review stage approval -> merge stacked PRs and move to Done
     if data.get("merge_stack"):
+        if not move_run(issue_key, data["status"], "done", "merging"):
+            respond(out_of_date(issue_link), replace_original=False)
+            return
         respond(f":hourglass_flowing_sand: {issue_link} review approved. Merging stacked PRs...")
 
         def _merge_and_close():
@@ -843,9 +942,12 @@ def handle_approve(ack, body, respond):
                 )
             except Exception as exc:
                 log.exception("Failed to merge PR stack for %s", issue_key)
-                app.client.chat_postMessage(
-                    channel=SLACK_CHANNEL_ID,
-                    text=f":rotating_light: Failed to merge PR stack for {issue_link}: `{exc}`",
+                move_run(issue_key, data["status"], "merging", "done")
+                post_with_button(
+                    f":rotating_light: Failed to merge PR stack for {issue_link}: `{str(exc)[:500]}`",
+                    "Retry merge",
+                    "factory_approve",
+                    json.dumps(data),
                 )
 
         threading.Thread(target=_merge_and_close, daemon=True).start()
@@ -867,9 +969,13 @@ def handle_approve(ack, body, respond):
     status = data["status"]
     done_label = data.get("done_label")
 
+    phase = next((p for p in get_phases(issue_key) if p["phase_id"] == phase_id), None)
+    if not phase or phase["state"] != "awaiting_review":
+        respond(out_of_date(issue_link), replace_original=False)
+        return
+
     # Later phases build on this one, so do not approve it while its CI is failing
     try:
-        phase = next(p for p in get_phases(issue_key) if p["phase_id"] == phase_id)
         checks = get_ci_checks(phase["pr_number"], WORKTREES_DIR / issue_key)
         problem = ci_approval_problem(checks)
     except Exception as exc:
@@ -883,31 +989,77 @@ def handle_approve(ack, body, respond):
         return
     ci_note = "" if checks else " _No CI checks found, so this was not independently verified._"
 
-    update_phase(issue_key, phase_id, "approved")
+    if not claim_phase(issue_key, phase_id, "awaiting_review", "approved"):
+        respond(out_of_date(issue_link), replace_original=False)
+        return
     if subtask_key:
-        transition_issue(subtask_key, "Done")
+        try:
+            transition_issue(subtask_key, "Done")
+        except Exception:
+            log.exception("Could not close sub-task %s", subtask_key)
 
     if phase_id < total_phases:
         respond(f":white_check_mark: {issue_link} *Phase {phase_id}/{total_phases}* approved. Starting Phase {phase_id + 1}...{ci_note}")
 
-        def _start_next_phase():
-            repo_path = REPOS_DIR / repo_name
-            wt_path = WORKTREES_DIR / issue_key
-            stage = load_stage_config(repo_path, status)
-            phases = get_phases(issue_key)
-            next_phase = next((p for p in phases if p["phase_id"] == phase_id + 1), None)
-            if stage and next_phase:
-                run_phase_build(issue_key, summary, status, stage, repo_name, wt_path, next_phase, total_phases)
-
-        threading.Thread(target=_start_next_phase, daemon=True).start()
+        threading.Thread(
+            target=start_next_phase, args=(issue_key, summary, status, repo_name), daemon=True
+        ).start()
     else:
-        if done_label:
-            add_label(issue_key, done_label)
-        set_run_state(issue_key, status, "done")
-        if transition_issue(issue_key, target):
+        try:
+            if done_label:
+                add_label(issue_key, done_label)
+            set_run_state(issue_key, status, "done")
+            moved = transition_issue(issue_key, target)
+        except Exception as exc:
+            log.exception("Could not finish the Build approval for %s", issue_key)
+            set_run_state(issue_key, status, "running")
+            update_phase(issue_key, phase_id, "awaiting_review")
+            respond(f":warning: {issue_link} not approved. Jira error: `{exc}`", replace_original=False)
+            return
+        if moved:
             respond(f":white_check_mark: {issue_link} final phase approved and moved to `{target}`.{ci_note}")
         else:
             respond(f":warning: Final phase approved, but failed to move {issue_link} to `{target}`.{ci_note}")
+
+
+def repo_path_for(issue_key: str) -> Path:
+    return REPOS_DIR / JIRA_PROJECT_REPO_MAP[issue_key.split("-", 1)[0]]
+
+
+@app.action("factory_retry")
+def handle_retry(ack, body, respond):
+    """Release a failed stage so the poller runs it again. Approved phases are kept."""
+    ack()
+    data = json.loads(body["actions"][0]["value"])
+    issue_key, status, phase_id = data["issue_key"], data["status"], data["phase_id"]
+    issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}>*"
+
+    phase = first_unfinished_phase(get_phases(issue_key))
+    same_phase = phase_id is None or (phase is not None and phase["phase_id"] == phase_id)
+    if get_run(issue_key) != (status, "failed") or not same_phase:
+        respond(out_of_date(issue_link), replace_original=False)
+        return
+
+    try:
+        # The poller skips issues that already have the stage's done_label
+        stage = load_stage_config(repo_path_for(issue_key), status)
+        if stage and stage.get("done_label"):
+            remove_label(issue_key, str(stage["done_label"]))
+    except Exception as exc:
+        log.exception("Could not retry %s", issue_key)
+        respond(f":warning: Could not retry {issue_link}: `{exc}`", replace_original=False)
+        return
+
+    if phase:
+        claim_phase(issue_key, phase["phase_id"], "failed", "pending")
+    if not release_run(issue_key, status, "failed"):
+        respond(out_of_date(issue_link), replace_original=False)
+        return
+
+    # Keep the failure details but swap the button for a note
+    note = f":repeat: Retry queued. It starts within about {POLL_INTERVAL} seconds."
+    blocks = body["message"]["blocks"][:-1] + [{"type": "section", "text": {"type": "mrkdwn", "text": note}}]
+    respond(text=note, blocks=blocks, replace_original=True)
 
 
 @app.action("factory_reject")
@@ -957,12 +1109,23 @@ def handle_reject_submission(ack, body, client):
         issue_link = f"*<{JIRA_BASE_URL}/browse/{issue_key}|{issue_key}: {summary}>*"
 
         try:
+            # Ignore old or repeated submissions, so they cannot restart work that has moved on
+            if data.get("is_phase"):
+                current = next((p for p in get_phases(issue_key) if p["phase_id"] == data["phase_id"]), None)
+                is_current = current is not None and current["state"] == "awaiting_review"
+            else:
+                is_current = get_run(issue_key) == (status, "done")
+            if not is_current:
+                client.chat_postMessage(channel=SLACK_CHANNEL_ID, text=out_of_date(issue_link))
+                return
+
             # 1. Phased Build rejection -> re-run just this Phase
             if data.get("is_phase"):
                 phase_id = data["phase_id"]
                 total_phases = data["total_phases"]
                 add_comment(issue_key, f"[Rejected in {status} — Phase {phase_id}/{total_phases} via Slack]\n\n{reason}")
-                update_phase(issue_key, phase_id, "pending")
+                if not claim_phase(issue_key, phase_id, "awaiting_review", "pending"):
+                    return
 
                 msg_text = (
                     f":x: {issue_link} *Phase {phase_id}/{total_phases}* rejected. "
@@ -973,13 +1136,7 @@ def handle_reject_submission(ack, body, client):
                 else:
                     client.chat_postMessage(channel=SLACK_CHANNEL_ID, text=msg_text)
 
-                repo_name = data["repo_name"]
-                repo_path = REPOS_DIR / repo_name
-                wt_path = WORKTREES_DIR / issue_key
-                stage = load_stage_config(repo_path, status)
-                phase = next((p for p in get_phases(issue_key) if p["phase_id"] == phase_id), None)
-                if stage and phase:
-                    run_phase_build(issue_key, summary, status, stage, repo_name, wt_path, phase, total_phases)
+                start_next_phase(issue_key, summary, status, data["repo_name"])
                 return
 
             # 2. Review rejection -> reset top Phase and send back to Build
@@ -994,12 +1151,12 @@ def handle_reject_submission(ack, body, client):
                     if build_stage and build_stage.get("done_label"):
                         remove_label(issue_key, str(build_stage["done_label"]))
 
-                clear_run_state(issue_key)
-
+                # Keep the Review run recorded until the ticket moves, so the poller cannot restart Review
                 phases = get_phases(issue_key)
                 if phases:
                     update_phase(issue_key, phases[-1]["phase_id"], "pending")
-                transition_issue(issue_key, "Build")
+                if not transition_issue(issue_key, "Build"):
+                    raise RuntimeError("Jira has no transition to Build")
 
                 msg_text = (
                     f":x: {issue_link} rejected in `{status}`. "
@@ -1015,7 +1172,7 @@ def handle_reject_submission(ack, body, client):
             add_comment(issue_key, f"[Rejected in {status} via Slack]\n\n{reason}")
             if done_label:
                 remove_label(issue_key, done_label)
-            clear_run_state(issue_key)
+            release_run(issue_key, status, "done")
 
             msg_text = f":x: {issue_link} rejected in `{status}`. Feedback posted to Jira; queued for re-run.\n> {reason}"
             if data.get("channel_id") and data.get("message_ts"):
@@ -1069,7 +1226,13 @@ def check_pushed(wt_path: Path, branch: str):
     if changes:
         raise ValueError(f"the agent left uncommitted changes: {', '.join(changes[:5])}")
 
-    subprocess.run(["git", "fetch", "origin", branch], cwd=wt_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "fetch", "origin", branch],
+        cwd=wt_path,
+        check=True,
+        capture_output=True,
+        timeout=GIT_FETCH_TIMEOUT,
+    )
     if git("rev-parse", "HEAD") != git("rev-parse", "FETCH_HEAD"):
         raise ValueError(f"`{branch}` does not match `origin/{branch}`")
 
@@ -1131,6 +1294,12 @@ def merge_pr_stack(issue_key: str, wt_path: Path, repo_path: Path | None = None)
         log.info("Cleaned up worktree for %s", issue_key)
 
 
+def fail_phase(issue_key: str, status: str, phase_id: int, result: StageResult, pr_number: int | None = None):
+    update_phase(issue_key, phase_id, "failed", pr_number=pr_number)
+    set_run_state(issue_key, status, "failed")
+    post_failure(issue_key, status, result, phase_id)
+
+
 def run_phase_build(
     issue_key: str,
     summary: str,
@@ -1142,27 +1311,25 @@ def run_phase_build(
     total_phases: int,
 ):
     phase_id = phase["phase_id"]
-    update_phase(issue_key, phase_id, "running")
+    if not claim_phase(issue_key, phase_id, "pending", "running"):
+        log.info("%s Phase %s is already running or finished", issue_key, phase_id)
+        return
+    lock = repo_lock(REPOS_DIR / repo_name)
     try:
-        checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
+        with lock:
+            checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
         result = run_stage(stage, f"{issue_key} --phase {phase_id}", wt_path)
         if result.ok:
             pr_number = get_pr_number(phase["branch"], wt_path)
             if not pr_number:
-                update_phase(issue_key, phase_id, "failed")
-                app.client.chat_postMessage(
-                    channel=SLACK_CHANNEL_ID,
-                    text=f":rotating_light: *{issue_key} (Phase {phase_id}/{total_phases})* exited without opening a PR:\n```{result.text[:2500]}```",
-                )
+                fail_phase(issue_key, status, phase_id, StageResult(False, result.text, "no PR was opened"))
                 return
 
             try:
-                check_pushed(wt_path, phase["branch"])
+                with lock:
+                    check_pushed(wt_path, phase["branch"])
             except ValueError as exc:
-                update_phase(issue_key, phase_id, "failed", pr_number=pr_number)
-                post_failure(
-                    f"{issue_key} (Phase {phase_id}/{total_phases})", status, StageResult(False, result.text, str(exc))
-                )
+                fail_phase(issue_key, status, phase_id, StageResult(False, result.text, str(exc)), pr_number)
                 return
 
             update_phase(issue_key, phase_id, "awaiting_review", pr_number=pr_number)
@@ -1182,15 +1349,29 @@ def run_phase_build(
                 output=result.text,
             )
         else:
-            update_phase(issue_key, phase_id, "failed")
-            post_failure(f"{issue_key} (Phase {phase_id}/{total_phases})", status, result)
+            fail_phase(issue_key, status, phase_id, result)
     except Exception as exc:
         log.exception("Error processing %s Phase %s", issue_key, phase_id)
-        update_phase(issue_key, phase_id, "failed")
-        app.client.chat_postMessage(
-            channel=SLACK_CHANNEL_ID,
-            text=f":rotating_light: Orchestrator error on *{issue_key} Phase {phase_id}*: `{exc}`",
-        )
+        fail_phase(issue_key, status, phase_id, StageResult(False, "", f"orchestrator error: `{exc}`"))
+
+
+def start_next_phase(issue_key: str, summary: str, status: str, repo_name: str):
+    """Run the next phase after one is approved or rejected."""
+    phases = get_phases(issue_key)
+    phase = next_runnable_phase(phases)
+    if not phase:
+        return
+    try:
+        stage = load_stage_config(REPOS_DIR / repo_name, status)
+        if not stage:
+            raise RuntimeError(f"No .factory/stages/*.md matches '{status}'")
+    except Exception as exc:
+        log.exception("Could not start %s Phase %s", issue_key, phase["phase_id"])
+        fail_phase(issue_key, status, phase["phase_id"], StageResult(False, "", str(exc)))
+        return
+    run_phase_build(
+        issue_key, summary, status, stage, repo_name, WORKTREES_DIR / issue_key, phase, len(phases)
+    )
 
 
 def process_issue(issue: dict):
@@ -1218,10 +1399,12 @@ def process_issue(issue: dict):
     if done_label and done_label in labels:
         return
 
-    set_run_state(issue_key, status, "running")
+    if not claim_run(issue_key, status):
+        return
     try:
         check_harness_config(stage)
-        wt_path = ensure_worktree(repo_path, issue_key)
+        with repo_lock(repo_path):
+            wt_path = ensure_worktree(repo_path, issue_key)
         resolve_feature_dir(wt_path, issue_key, summary)
 
         skill = stage["skill"].lstrip("/")
@@ -1229,7 +1412,7 @@ def process_issue(issue: dict):
         # Build runs one phase at a time from stack.json
         if skill == "factory-build":
             phases = seed_phases_from_stack(issue_key, project_key, wt_path)
-            next_phase = next((p for p in phases if p["state"] == "pending"), None)
+            next_phase = next_runnable_phase(phases)
             if next_phase:
                 run_phase_build(
                     issue_key, summary, status, stage, repo_name, wt_path, next_phase, len(phases)
@@ -1270,10 +1453,31 @@ def process_issue(issue: dict):
     except Exception as exc:
         log.exception("Error processing %s", issue_key)
         set_run_state(issue_key, status, "failed")
-        app.client.chat_postMessage(
-            channel=SLACK_CHANNEL_ID,
-            text=f":rotating_light: Orchestrator error on *{issue_key}*: `{exc}`",
-        )
+        post_failure(issue_key, status, StageResult(False, "", f"orchestrator error: `{exc}`"))
+
+
+def recover_interrupted_runs():
+    """At startup no agent is running yet, so offer Retry for anything a restart cut off."""
+    with db_lock, sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT issue_key, status FROM runs WHERE state IN ('running', 'merging')"
+        ).fetchall()
+
+    interrupted = StageResult(False, "", "the worker restarted before this finished")
+    for issue_key, status in rows:
+        try:
+            stage = load_stage_config(repo_path_for(issue_key), status) or {}
+            phases = get_phases(issue_key)
+            if phases and str(stage.get("skill", "")).lstrip("/") == "factory-build":
+                # If all are approved, the restart hit the final approval, so redo the last phase
+                phase = first_unfinished_phase(phases) or phases[-1]
+                if phase["state"] != "awaiting_review":
+                    fail_phase(issue_key, status, phase["phase_id"], interrupted)
+            else:
+                set_run_state(issue_key, status, "failed")
+                post_failure(issue_key, status, interrupted)
+        except Exception:
+            log.exception("Could not recover %s", issue_key)
 
 
 def poll_loop():
@@ -1292,5 +1496,6 @@ def poll_loop():
 
 if __name__ == "__main__":
     init_db()
+    recover_interrupted_runs()
     threading.Thread(target=poll_loop, daemon=True).start()
     SocketModeHandler(app, SLACK_APP_TOKEN).start()

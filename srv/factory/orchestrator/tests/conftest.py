@@ -80,3 +80,14 @@ def slack(monkeypatch, worker):
     post = Mock()
     monkeypatch.setattr(worker.app.client, "chat_postMessage", post)
     return post
+
+
+@pytest.fixture
+def buttons(slack):
+    """Action IDs of the buttons on the last Slack message."""
+
+    def _buttons():
+        blocks = slack.call_args.kwargs.get("blocks", [])
+        return [e["action_id"] for b in blocks if b["type"] == "actions" for e in b["elements"]]
+
+    return _buttons

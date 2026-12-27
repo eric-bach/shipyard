@@ -132,12 +132,12 @@ def run_issue(monkeypatch, worker, wt_path, status, skill):
     )
 
 
-def test_done_without_a_spec_file_fails_the_stage(monkeypatch, worker, slack, tmp_path):
+def test_done_without_a_spec_file_fails_the_stage(monkeypatch, worker, slack, buttons, tmp_path):
     monkeypatch.setattr(worker, "run_stage", lambda *args: worker.StageResult(True, "Wrote the spec"))
     run_issue(monkeypatch, worker, tmp_path, "Spec", "factory-spec")
 
     message = slack.call_args.kwargs
-    assert "blocks" not in message
+    assert buttons() == ["factory_retry"]
     assert "spec.md` was not created" in message["text"] and "Wrote the spec" in message["text"]
 
 

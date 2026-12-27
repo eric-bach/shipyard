@@ -54,7 +54,7 @@ def test_run_state_is_handled_per_status(worker, state):
     worker.set_run_state("FAC-1", "Spec", state)
     assert worker.is_already_handled("FAC-1", "Spec")
     assert not worker.is_already_handled("FAC-1", "Plan")
-    worker.clear_run_state("FAC-1")
+    assert worker.release_run("FAC-1", "Spec", state)
     assert not worker.is_already_handled("FAC-1", "Spec")
 
 
@@ -282,7 +282,7 @@ def test_fallback_only_runs_on_harness_errors(launch, outcome, harnesses):
     assert [cmd[0] for cmd, _ in calls] == harnesses
 
 
-def test_blocked_stage_gets_no_label_or_approve_button(monkeypatch, worker, slack, tmp_path):
+def test_blocked_stage_gets_no_label_or_approve_button(monkeypatch, worker, slack, buttons, tmp_path):
     stage = {"harness": "claude", "skill": "/factory-spec", "next_status": "Plan", "done_label": "spec-ready"}
     monkeypatch.setattr(worker, "sync_base_repo", lambda repo: None)
     monkeypatch.setattr(worker, "load_stage_config", lambda repo, status: stage)
@@ -296,7 +296,7 @@ def test_blocked_stage_gets_no_label_or_approve_button(monkeypatch, worker, slac
 
     slack.assert_called_once()
     message = slack.call_args.kwargs
-    assert "blocks" not in message
+    assert buttons() == ["factory_retry"]
     assert "`BLOCKED`" in message["text"] and "No ticket" in message["text"]
 
 
