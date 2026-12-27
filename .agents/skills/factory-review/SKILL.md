@@ -51,7 +51,13 @@ You are running inside an automated, headless software factory inside an isolate
      FACTORY_EOF
      ```
    - Keep the quotes around `'FACTORY_EOF'`, and put the closing `FACTORY_EOF` at the very start of its own line. Without the quotes, bash runs any text in backticks or `$(...)` as a command.
-   - Use the `mcp-atlassian` Jira comment tool to post the same concise review summary onto `<ISSUE_KEY>`.
+   - Use the `mcp-atlassian` Jira comment tool to post the same review as a new comment on `<ISSUE_KEY>`, but replace its `VERDICT:` line with this heading and verdict:
+     ```markdown
+     # Review: <ISSUE_KEY> <Issue Title>
+
+     **✅ PASS** or **🚩 FLAGGED**
+     ```
+   - Use the heading and emoji only in Jira. The GitHub comment and your final output must keep the plain `VERDICT:` line, because later stages look for it.
 
 5. **Final output:**
    - Start with `VERDICT: PASS` or `VERDICT: FLAGGED` on a line of its own, and give only one verdict. The orchestrator reads this line to decide whether to offer the merge, and treats a missing verdict as a failed review.
