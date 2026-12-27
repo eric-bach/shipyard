@@ -684,11 +684,35 @@ class StageResult:
     harness_error: bool = False
 
 
+# The only variables agents receive, so the worker's own secrets stay with the worker.
+# Add names for a particular server with AGENT_ENV_ALLOW rather than here.
+AGENT_ENV = {
+    # System
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TZ",
+    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+    # Config folders, and the keyring where CLIs may keep their sign-in
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    # Network
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    # Sign-in for claude, gh and git push
+    "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR",
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "SSH_AUTH_SOCK",
+}
+
+
+def agent_env() -> dict[str, str]:
+    extra = {name.strip() for name in os.environ.get("AGENT_ENV_ALLOW", "").split(",")}
+    return {name: value for name, value in os.environ.items() if name in AGENT_ENV | extra}
+
+
 def run_cli(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, str, str]:
     """Run a CLI in its own process group, so a timeout also kills anything it started."""
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
+        env=agent_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1635,6 +1659,7 @@ def poll_loop():
 
 if __name__ == "__main__":
     init_db()
+    log.info("Variables not passed to agents: %s", ", ".join(sorted(os.environ.keys() - agent_env().keys())))
     recover_interrupted_runs()
     threading.Thread(target=poll_loop, daemon=True).start()
     SocketModeHandler(app, SLACK_APP_TOKEN).start()

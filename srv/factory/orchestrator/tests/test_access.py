@@ -1,5 +1,7 @@
 """Who the factory acts as, and what it may reach."""
 
+import json
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -60,3 +62,47 @@ def test_slack_links_still_use_the_site_url(monkeypatch, worker, slack):
     message = str(slack.call_args)
     assert f"{SITE}/browse/FAC-1" in message
     assert GATEWAY not in message
+
+
+@pytest.fixture
+def child_env(worker, real_subprocess, tmp_path):
+    """The environment a real agent process receives."""
+
+    def _child_env():
+        code = "import json, os; print(json.dumps(dict(os.environ)))"
+        rc, out, err = worker.run_cli([sys.executable, "-c", code], tmp_path, 30)
+        assert rc == 0, err
+        return json.loads(out)
+
+    return _child_env
+
+
+def test_agents_do_not_get_the_workers_secrets(monkeypatch, child_env):
+    monkeypatch.setenv("SOME_NEW_SECRET", "x")
+
+    env = child_env()
+
+    assert not [name for name in env if name.startswith(("SLACK_", "JIRA_", "FACTORY_"))]
+    assert "SOME_NEW_SECRET" not in env
+
+
+def test_agents_get_what_their_tools_need(monkeypatch, child_env):
+    needed = ("HOME", "SSH_AUTH_SOCK", "GH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+    for name in needed:
+        monkeypatch.setenv(name, f"test-{name}")
+
+    env = child_env()
+
+    assert {name: env.get(name) for name in needed} == {name: f"test-{name}" for name in needed}
+    assert env["PATH"]
+
+
+def test_extra_variables_can_be_allowed(monkeypatch, child_env):
+    monkeypatch.setenv("JAVA_HOME", "/opt/java")
+    monkeypatch.setenv("NVM_DIR", "/opt/nvm")
+    monkeypatch.setenv("AGENT_ENV_ALLOW", "JAVA_HOME, NVM_DIR,NOT_SET,")
+
+    env = child_env()
+
+    assert (env["JAVA_HOME"], env["NVM_DIR"]) == ("/opt/java", "/opt/nvm")
+    assert "NOT_SET" not in env
