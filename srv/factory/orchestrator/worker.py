@@ -53,7 +53,7 @@ SLACK_APPROVER_IDS = parse_approver_ids(os.environ.get("SLACK_APPROVER_IDS"))
 
 SUPPORTED_HARNESSES = ("claude", "agy")
 DEFAULT_TIMEOUT = "10m"
-DEFAULT_TOOLS = "Bash,Read,Write,Edit,mcp__mcp-atlassian__*"
+DEFAULT_TOOLS = "Bash,Read,Write,Edit,WebSearch,WebFetch,mcp__mcp-atlassian__*"
 
 REPOS_DIR = Path(os.environ["FACTORY_REPOS_DIR"])
 WORKTREES_DIR = Path(os.environ["FACTORY_WORKTREES_DIR"])
@@ -798,9 +798,13 @@ def run_harness(harness: str, skill: str, issue_key: str, stage: dict, cwd: Path
         log.error("%s timed out after %ss: %s", harness, proc_timeout, prompt.splitlines()[0])
         return StageResult(False, "", f"{harness} timed out after {proc_timeout // 60} minutes", harness_error=True)
 
-    if rc != 0:
-        log.error("Harness stderr: %s", err)
-    return parse_result(harness, rc, out, err)
+    result = parse_result(harness, rc, out, err)
+    if result.harness_error:
+        # Claude reports most errors in its JSON output and leaves stderr empty
+        log.error("%s: %s", result.reason, (result.text or out)[:2000])
+        if err.strip():
+            log.error("Harness stderr: %s", err)
+    return result
 
 
 STATUS_LINE = re.compile(r"FACTORY_STATUS:\s*(DONE|BLOCKED|PLAN_INVALID)")

@@ -130,7 +130,7 @@ def option(cmd, name):
 
 def test_default_tools(command):
     cmd = command()
-    assert option(cmd, "--allowedTools") == "Bash,Read,Write,Edit,mcp__mcp-atlassian__*"
+    assert option(cmd, "--allowedTools") == "Bash,Read,Write,Edit,WebSearch,WebFetch,mcp__mcp-atlassian__*"
     assert "--disallowedTools" not in cmd
 
 

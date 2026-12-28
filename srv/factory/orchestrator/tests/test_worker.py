@@ -315,3 +315,18 @@ def test_timeout_kills_child_processes(worker, real_subprocess, tmp_path):
         worker.run_cli([sys.executable, "-c", parent], tmp_path, 1)
     time.sleep(3)
     assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "out, logged",
+    [
+        (json.dumps({"is_error": True, "result": "Not logged in"}), "Not logged in"),
+        (json.dumps({"is_error": True, "subtype": "error_new_kind"}), "error_new_kind"),
+    ],
+)
+def test_harness_errors_are_logged_with_their_reason(monkeypatch, worker, tmp_path, caplog, out, logged):
+    # Claude reports most errors in its JSON output and leaves stderr empty
+    monkeypatch.setattr(worker, "run_cli", lambda *args: (1, out, ""))
+    worker.run_stage({"skill": "/factory-spec", "harness": "claude"}, "FAC-1", tmp_path)
+    assert "claude reported an error (exit code 1)" in caplog.text
+    assert logged in caplog.text
