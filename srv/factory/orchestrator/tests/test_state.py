@@ -208,6 +208,16 @@ def test_failed_merge_can_be_tried_again(monkeypatch, worker, slack):
     assert worker.get_run("FAC-1") == ("Review", "done")
 
 
+def test_merge_reports_a_ticket_that_did_not_move(monkeypatch, worker, slack):
+    worker.set_run_state("FAC-1", "Review", "done")
+    monkeypatch.setattr(worker, "merge_pr_stack", Mock())
+    monkeypatch.setattr(worker, "transition_issue", Mock(return_value=False))
+    click_approve(worker, REVIEW_CARD)
+    wait_until(lambda: slack.called)
+    assert "could not move it" in slack.call_args.kwargs["text"]
+    assert worker.get_run("FAC-1") == ("Review", "done")
+
+
 def test_reject_reruns_the_same_phase(monkeypatch, worker):
     add_phases(worker, "approved", "awaiting_review")
     monkeypatch.setattr(worker, "add_comment", Mock())

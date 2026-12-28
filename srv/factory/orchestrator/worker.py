@@ -326,7 +326,8 @@ def transition_issue(issue_key: str, target_status: str) -> bool:
     resp = requests.get(url, auth=JIRA_AUTH, timeout=15)
     resp.raise_for_status()
 
-    for t in resp.json().get("transitions", []):
+    transitions = resp.json().get("transitions", [])
+    for t in transitions:
         if t["to"]["name"].lower() == target_status.lower():
             post = requests.post(
                 url,
@@ -338,8 +339,31 @@ def transition_issue(issue_key: str, target_status: str) -> bool:
             log.info("Transitioned %s -> %s", issue_key, target_status)
             return True
 
-    log.error("No transition found for %s -> %s", issue_key, target_status)
+    # Jira does not offer the status an issue is already in
+    issue = requests.get(
+        f"{JIRA_API_URL}/rest/api/3/issue/{issue_key}",
+        auth=JIRA_AUTH,
+        params={"fields": "status"},
+        timeout=15,
+    )
+    issue.raise_for_status()
+    current = issue.json()["fields"]["status"]["name"]
+    if current.lower() == target_status.lower():
+        return True
+
+    offered = ", ".join(t["to"]["name"] for t in transitions) or "none"
+    log.warning("Cannot move %s from %s to %s. Jira offers: %s", issue_key, current, target_status, offered)
     return False
+
+
+def move_subtask(subtask_key: str | None, target_status: str | None):
+    """Show a phase's progress in Jira. A failure here never stops the phase."""
+    if not subtask_key or not target_status:
+        return
+    try:
+        transition_issue(subtask_key, target_status)
+    except Exception:
+        log.exception("Could not move sub-task %s to %s", subtask_key, target_status)
 
 
 def build_phase_adf(phase: dict) -> dict:
@@ -460,7 +484,7 @@ def repo_lock(repo_path: Path) -> threading.Lock:
 def sync_base_repo(repo_path: Path):
     with repo_lock(repo_path):
         subprocess.run(["git", "fetch", "origin"], cwd=repo_path, check=True, timeout=GIT_FETCH_TIMEOUT)
-        subprocess.run(["git", "merge", "--ff-only", "origin/main"], cwd=repo_path, check=True)
+        subprocess.run(["git", "merge", "--quiet", "--ff-only", "origin/main"], cwd=repo_path, check=True)
 
 
 def load_stage_config(repo_path: Path, board_status: str) -> dict | None:
@@ -1102,7 +1126,14 @@ def handle_approve(ack, body, respond):
             repo_path = REPOS_DIR / data["repo_name"] if data.get("repo_name") else None
             try:
                 merge_pr_stack(issue_key, wt_path, repo_path)
-                transition_issue(issue_key, target)
+                if not transition_issue(issue_key, target):
+                    # Keep the Review run recorded, so the poller does not review it again
+                    move_run(issue_key, data["status"], "merging", "done")
+                    app.client.chat_postMessage(
+                        channel=SLACK_CHANNEL_ID,
+                        text=f":warning: {issue_link} — stacked PRs merged, but Jira could not move it to `{target}`. Move it by hand.",
+                    )
+                    return
                 set_run_state(issue_key, target, "done")
                 app.client.chat_postMessage(
                     channel=SLACK_CHANNEL_ID,
@@ -1161,11 +1192,7 @@ def handle_approve(ack, body, respond):
     if not claim_phase(issue_key, phase_id, "awaiting_review", "approved"):
         respond(out_of_date(issue_link), replace_original=False)
         return
-    if subtask_key:
-        try:
-            transition_issue(subtask_key, "Done")
-        except Exception:
-            log.exception("Could not close sub-task %s", subtask_key)
+    move_subtask(subtask_key, "Done")
 
     if phase_id < total_phases:
         resolve_feedback(issue_key, status, phase_id)
@@ -1570,6 +1597,7 @@ def run_phase_build(
     if not claim_phase(issue_key, phase_id, "pending", "running"):
         log.info("%s Phase %s is already running or finished", issue_key, phase_id)
         return
+    move_subtask(phase.get("subtask_key"), status)
     lock = repo_lock(REPOS_DIR / repo_name)
     try:
         with lock:
@@ -1591,8 +1619,7 @@ def run_phase_build(
 
             update_phase(issue_key, phase_id, "awaiting_review", pr_number=pr_number)
             link_pr_stack(issue_key, wt_path)
-            if phase.get("subtask_key"):
-                transition_issue(phase["subtask_key"], "In Progress")
+            move_subtask(phase.get("subtask_key"), stage.get("next_status"))
 
             post_phase_review_card(
                 issue_key=issue_key,

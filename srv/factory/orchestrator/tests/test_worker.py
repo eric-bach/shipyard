@@ -3,6 +3,8 @@ import os
 import sys
 import time
 
+from unittest.mock import Mock
+
 import pytest
 import requests
 
@@ -330,3 +332,32 @@ def test_harness_errors_are_logged_with_their_reason(monkeypatch, worker, tmp_pa
     worker.run_stage({"skill": "/factory-spec", "harness": "claude"}, "FAC-1", tmp_path)
     assert "claude reported an error (exit code 1)" in caplog.text
     assert logged in caplog.text
+
+
+# --- Jira status ---
+@pytest.mark.parametrize("current, moved", [("Build", True), ("Done", False)])
+def test_transition_that_jira_does_not_offer(monkeypatch, worker, caplog, current, moved):
+    body = {"transitions": [{"id": "1", "to": {"name": "Plan"}}], "fields": {"status": {"name": current}}}
+    monkeypatch.setattr(worker.requests, "get", Mock(return_value=Mock(json=lambda: body)))
+    assert worker.transition_issue("FAC-2", "Build") is moved
+    assert ("Jira offers: Plan" in caplog.text) is not moved
+
+
+@pytest.mark.parametrize("jira", [Mock(return_value=True), Mock(side_effect=RuntimeError("Jira is down"))])
+def test_subtask_follows_the_phase(monkeypatch, worker, slack, tmp_path, jira):
+    worker.insert_phase("FAC-1", 1, "FAC-2", "API", "factory/fac-1-p1", "main")
+    monkeypatch.setattr(worker, "transition_issue", jira)
+    monkeypatch.setattr(worker, "checkout_phase_branch", lambda *args: None)
+    monkeypatch.setattr(worker, "get_pr_number", lambda *args: 10)
+    monkeypatch.setattr(worker, "check_pushed", lambda *args: None)
+
+    def run_stage(*args):
+        jira.assert_called_once_with("FAC-2", "Build")
+        return worker.StageResult(True, "Built it")
+
+    monkeypatch.setattr(worker, "run_stage", run_stage)
+    phase = worker.get_phases("FAC-1")[0]
+    worker.run_phase_build("FAC-1", "Thing", "Build", {"next_status": "Review"}, "sandbox", tmp_path, phase, 1)
+
+    assert [c.args for c in jira.call_args_list] == [("FAC-2", "Build"), ("FAC-2", "Review")]
+    assert worker.get_phases("FAC-1")[0]["state"] == "awaiting_review"
