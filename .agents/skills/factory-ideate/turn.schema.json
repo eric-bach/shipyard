@@ -1,0 +1,57 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reply", "questions", "brief"],
+  "properties": {
+    "reply": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The message to the thread, in Slack formatting. Does not repeat the questions or the brief."
+    },
+    "questions": {
+      "type": "array",
+      "maxItems": 5,
+      "description": "Every question still open, including unanswered ones under their original number.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["number", "question", "guess"],
+        "properties": {
+          "number": { "type": "integer", "minimum": 1, "description": "Never reused in a thread." },
+          "question": { "type": "string", "minLength": 1 },
+          "guess": { "type": "string", "minLength": 1, "description": "The expected answer and, briefly, why." }
+        }
+      }
+    },
+    "brief": {
+      "description": "Null until someone agrees with the restated idea or asks for the brief as it stands.",
+      "anyOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "title",
+            "problem",
+            "direction",
+            "success_criteria",
+            "assumptions",
+            "not_doing",
+            "open_questions",
+            "sources"
+          ],
+          "properties": {
+            "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "problem": { "type": "string", "minLength": 1 },
+            "direction": { "type": "string", "minLength": 1 },
+            "success_criteria": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "assumptions": { "type": "array", "items": { "type": "string" } },
+            "not_doing": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+            "open_questions": { "type": "array", "items": { "type": "string" } },
+            "sources": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      ]
+    }
+  }
+}
