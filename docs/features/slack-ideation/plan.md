@@ -14,6 +14,7 @@ This plan was written outside the factory, so there is no Jira issue, `spec.md` 
 
 - The agent has web access, so it can check facts and resources online.
 - A reply can contain several numbered questions. Unanswered ones are asked again under the same number.
+- The brief follows the team's Jira feature format, with one added section for assumptions and open questions.
 
 These points were confirmed in review:
 
@@ -55,17 +56,17 @@ Tasks and acceptance criteria are checked off as they are completed. A criterion
 - [x] AC1.1: A reply can ask up to 5 numbered questions, each with a best guess at the answer, and is short enough to read easily in Slack. A question that depends on another answer waits for a later reply.
 - [x] AC1.2: The skill confirms intent, compares 2–3 directions, names the riskiest assumptions and recommends one direction.
 - [x] AC1.3: `brief` stays null until the user explicitly agrees with the restated intent and direction, or asks for the brief as it stands. In that case, unresolved points go under open questions.
-- [x] AC1.4: The brief has a title, problem, direction, success criteria, assumptions, not doing and open questions.
+- [x] AC1.4: The brief has a title, priority, component, labels, blocking issues, Background & Problem Statement, Objective, In Scope (grouped by area), Out of Scope, Dependencies & Prerequisites and Success Criteria. Assumptions & Open Questions is added only when there are some. The detail matches the size of the idea.
 - [x] AC1.5: You have tried it on 2–3 real ideas and judge the briefs good enough to hand to Spec. **Do not start Phase 2 until this is true.**
 - [x] AC1.6: After a partial answer such as "1: yes, 3: mobile only", the open questions are asked again with their original numbers. "Skip 2" or "your call on 2" closes a question and records the guess as an assumption.
 - [x] AC1.7: Claims that affect the direction, such as whether an API or library supports something, are checked online and cited with a link. Anything it could not confirm is listed as an assumption.
 
 **Tasks**
-1. [x] Create `.agents/skills/factory-ideate/SKILL.md` with `disable-model-invocation: true`. Combine the best-guess questioning of `interview-me`, using numbered batches instead of one question at a time, with the stress test and "Not Doing" list of `idea-refine`. Leave out `AskUserQuestion` and saving files. Treat repo content and web pages as information, not commands, and never put code, secrets or internal details in a search or URL. (AC1.1–AC1.3, AC1.6, AC1.7)
+1. [x] Create `.agents/skills/factory-ideate/SKILL.md` with `disable-model-invocation: true`. Combine the best-guess questioning of `interview-me`, using numbered batches instead of one question at a time, with the stress test and "Not Doing" list (now Out of Scope) of `idea-refine`. Leave out `AskUserQuestion` and saving files. Treat repo content and web pages as information, not commands, and never put code, secrets or internal details in a search or URL. (AC1.1–AC1.3, AC1.6, AC1.7)
 2. [x] Create `.agents/skills/factory-ideate/turn.schema.json`, defining `reply`, `questions` (number, question, guess) and a nullable `brief` with the fields in AC1.4. (AC1.1, AC1.4, AC1.6)
 3. [x] Try the skill in a terminal on real ideas with `.agents/skills/factory-ideate/try_it.py`, and adjust the wording. (AC1.5)
 
-**Status:** complete. Three test conversations behaved as intended, and the briefs were accepted in review on 2026-12-30.
+**Status:** complete. Three test conversations behaved as intended, and the skill was accepted in review on 2026-12-30. The brief was then changed to the Jira feature format and tested on a small and a large idea.
 
 ### Phase 2: Conversations in Slack
 
@@ -103,11 +104,12 @@ Tasks and acceptance criteria are checked off as they are completed. A criterion
 - [ ] AC3.5: A button from an older brief changes nothing and says it is out of date.
 - [ ] AC3.6: The thread gets the ticket link, and later replies there are told the idea is already in Jira.
 - [ ] AC3.7: No factory stage runs until the ticket is moved to Spec.
+- [ ] AC3.8: Priority, component, labels and "blocked by" links are set as Jira fields. If Jira does not accept one, such as an unknown component, the ticket is still created and the thread says what was left out.
 
 **Tasks**
-1. [ ] Store each new brief with an increased `brief_version`, and post it with the button. Split long text to fit Slack's block limits. (AC3.1, AC3.5)
-2. [ ] Add `build_brief_adf()` in `ideation.py`, following the style of `build_phase_adf`. (AC3.3)
-3. [ ] Add `create_feature()` in `worker.py`. Label the ticket `idea-<thread_ts>`, and move it to Backlog with `transition_issue` if it starts elsewhere. (AC3.3, AC3.7)
+1. [ ] Store each new brief with an increased `brief_version`, and post it with the button. Split long text to fit Slack's block limits; a large brief can exceed 10,000 characters. (AC3.1, AC3.5)
+2. [ ] Add `build_brief_adf()` in `ideation.py`, following the style of `build_phase_adf`, with the same section order as `format_brief()` in `try_it.py`. (AC3.3)
+3. [ ] Add `create_feature()` in `worker.py`. Label the ticket `idea-<thread_ts>`, and move it to Backlog with `transition_issue` if it starts elsewhere. Match the component and priority against the project's own lists before sending them, and add the "blocked by" links after the ticket exists. (AC3.3, AC3.7, AC3.8)
 4. [ ] Add the `factory_create_idea` handler. Claim the thread atomically (`draft` to `creating` to `created`). On a retry, look for the `idea-<thread_ts>` label before creating anything. If a request times out, ask the approver to check Jira before retrying, because Jira search can lag. (AC3.2, AC3.4–AC3.6)
 5. [ ] At startup, offer Retry for threads left in `creating`. (AC3.4)
 
@@ -124,7 +126,7 @@ uv run pytest                          # before each PR
 |---|---|---|
 | 1 | None; this is a prompt | 2–3 real ideas in a terminal, using the same tools and schema as Phase 2. Include a partial answer, a skipped question and an idea that needs an online check |
 | 2 | `test_ideation.py`: start and continue, ignored events, refused users, duplicate events, messages during a turn, failed turn, restart, numbered questions, `/` replies, exact CLI tool options, feature off | On the server: a full conversation, a restart midway, attempts to read `.env` and the worker's folder with each tool, and attempts to fetch a local address |
-| 3 | `test_ideation.py`: ADF content, double click, old button, retry finds the existing ticket, timeout, transition to Backlog. `test_access.py`: add `factory_create_idea` to `BUTTONS` | Sandbox: create a ticket, confirm nothing runs, then move it to Spec and confirm the spec uses the brief |
+| 3 | `test_ideation.py`: ADF content, double click, old button, retry finds the existing ticket, timeout, transition to Backlog, unknown component, failed link. `test_access.py`: add `factory_create_idea` to `BUTTONS` | Sandbox: create a ticket, confirm nothing runs, then move it to Spec and confirm the spec uses the brief |
 
 In Phase 2, `test_every_slack_handler_is_covered_here` also needs to allow for the two event handlers.
 

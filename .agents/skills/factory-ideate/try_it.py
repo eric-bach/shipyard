@@ -54,10 +54,33 @@ def show(turn: dict):
     for q in turn["questions"]:
         print(f"{q['number']}. {q['question']}\n   My guess: {q['guess']}")
     if turn["brief"]:
-        print("--- BRIEF ---")
-        for name, value in turn["brief"].items():
-            text = value if isinstance(value, str) else "".join(f"\n  - {item}" for item in value) or "none"
-            print(f"{name}: {text}")
+        print(f"--- BRIEF ---\n{format_brief(turn['brief'])}")
+
+
+def format_brief(brief: dict) -> str:
+    """The brief laid out like the Jira feature it will become."""
+
+    def bullets(items: list[str], mark: str = "-") -> str:
+        return "\n".join(f"{mark} {item}" for item in items)
+
+    fields = [f"# {brief['title']}\n", "Issue Type: Feature", f"Priority: {brief['priority']}"]
+    if brief["component"]:
+        fields.append(f"Component: {brief['component']}")
+    if brief["labels"]:
+        fields.append(f"Labels: {', '.join(brief['labels'])}")
+    fields += [f"Blocked By: [{b['key']}] {b['reason']}" for b in brief["blocked_by"]]
+
+    areas = [f"{n}. {a['area']}\n{bullets(a['items'])}" for n, a in enumerate(brief["in_scope"], 1)]
+    sections = [
+        ("Background & Problem Statement", brief["background"]),
+        ("Objective", brief["objective"]),
+        ("In Scope", "\n\n".join(areas)),
+        ("Out of Scope", bullets(brief["out_of_scope"])),
+        ("Dependencies & Prerequisites", bullets(brief["dependencies"])),
+        ("Success Criteria", bullets(brief["success_criteria"], "- [ ]")),
+        ("Assumptions & Open Questions", bullets(brief["assumptions_and_open_questions"])),
+    ]
+    return "\n".join(fields) + "".join(f"\n\n## {name}\n\n{text}" for name, text in sections if text)
 
 
 def remove_clone(path: str):

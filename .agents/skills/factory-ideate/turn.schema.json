@@ -1,7 +1,11 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["reply", "questions", "brief"],
+  "required": [
+    "reply",
+    "questions",
+    "brief"
+  ],
   "properties": {
     "reply": {
       "type": "string",
@@ -15,40 +19,178 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["number", "question", "guess"],
+        "required": [
+          "number",
+          "question",
+          "guess"
+        ],
         "properties": {
-          "number": { "type": "integer", "minimum": 1, "description": "Never reused in a thread." },
-          "question": { "type": "string", "minLength": 1 },
-          "guess": { "type": "string", "minLength": 1, "description": "The expected answer and, briefly, why." }
+          "number": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Never reused in a thread."
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "guess": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The expected answer and, briefly, why."
+          }
         }
       }
     },
     "brief": {
       "description": "Null until someone agrees with the restated idea or asks for the brief as it stands.",
       "anyOf": [
-        { "type": "null" },
+        {
+          "type": "null"
+        },
         {
           "type": "object",
           "additionalProperties": false,
           "required": [
             "title",
-            "problem",
-            "direction",
+            "priority",
+            "component",
+            "labels",
+            "blocked_by",
+            "background",
+            "objective",
+            "in_scope",
+            "out_of_scope",
+            "dependencies",
             "success_criteria",
-            "assumptions",
-            "not_doing",
-            "open_questions",
-            "sources"
+            "assumptions_and_open_questions"
           ],
           "properties": {
-            "title": { "type": "string", "minLength": 1, "maxLength": 120 },
-            "problem": { "type": "string", "minLength": 1 },
-            "direction": { "type": "string", "minLength": 1 },
-            "success_criteria": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-            "assumptions": { "type": "array", "items": { "type": "string" } },
-            "not_doing": { "type": "array", "minItems": 1, "items": { "type": "string" } },
-            "open_questions": { "type": "array", "items": { "type": "string" } },
-            "sources": { "type": "array", "items": { "type": "string" } }
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "priority": {
+              "type": "string",
+              "enum": [
+                "Highest",
+                "High",
+                "Medium",
+                "Low",
+                "Lowest"
+              ]
+            },
+            "component": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "minLength": 1
+                }
+              ],
+              "description": "The part of the product this belongs to, or null if unclear."
+            },
+            "labels": {
+              "type": "array",
+              "maxItems": 6,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]*$"
+              }
+            },
+            "blocked_by": {
+              "type": "array",
+              "description": "Jira issues named in the thread that must be finished first.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "reason"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string",
+                    "pattern": "^[A-Z][A-Z0-9_]*-[0-9]+$"
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "background": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Background & Problem Statement. Paragraphs separated by blank lines."
+            },
+            "objective": {
+              "type": "string",
+              "minLength": 1
+            },
+            "in_scope": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "area",
+                  "items"
+                ],
+                "properties": {
+                  "area": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  }
+                }
+              }
+            },
+            "out_of_scope": {
+              "type": "array",
+              "minItems": 1,
+              "description": "Each with its reason.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "dependencies": {
+              "type": "array",
+              "description": "Dependencies & Prerequisites.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "success_criteria": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "assumptions_and_open_questions": {
+              "type": "array",
+              "description": "Anything unproven or undecided.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
           }
         }
       ]
