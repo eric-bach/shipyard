@@ -423,10 +423,23 @@ def installed_skill(monkeypatch, tmp_path, worker):
     return skill
 
 
-def test_off_without_a_channel(monkeypatch, worker, installed_skill):
+def test_off_without_a_channel(monkeypatch, worker, installed_skill, caplog):
     monkeypatch.setenv("SLACK_IDEAS_CHANNEL_ID", "")
     assert worker.start_ideation() is None
     assert worker.app._listeners == []
+    assert "SLACK_IDEAS_CHANNEL_ID is not set" in caplog.text
+
+
+def test_startup_log_says_what_is_running(worker, installed_skill, caplog):
+    caplog.set_level("INFO")
+    worker.log_listening(worker.start_ideation())
+    assert "Factory worker is running: projects FAC (sandbox), approvals in Slack channel C_TEST" in caplog.text
+    assert f"Ideation bot is listening: Slack channel {CHANNEL}" in caplog.text
+
+    caplog.clear()
+    worker.log_listening(None)
+    assert "Factory worker is running" in caplog.text
+    assert "Ideation bot is not running" in caplog.text
 
 
 def test_on_with_a_channel(monkeypatch, worker, installed_skill):

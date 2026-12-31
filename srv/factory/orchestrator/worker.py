@@ -1800,6 +1800,7 @@ def start_ideation() -> Ideation | None:
     """Connect the ideas channel. It is optional, so a problem here must not stop the factory."""
     channel_id = os.environ.get("SLACK_IDEAS_CHANNEL_ID", "").strip()
     if not channel_id:
+        log.warning("Ideation is off because SLACK_IDEAS_CHANNEL_ID is not set")
         return None
     
     # The reply format is installed with the skill, so the two always match
@@ -1829,15 +1830,28 @@ def start_ideation() -> Ideation | None:
     
         return None
     
-    log.info("Ideation is on in Slack channel %s", channel_id)
-    
     return ideation
+
+
+def log_listening(ideation: Ideation | None):
+    """Say what is running. Call this only once Slack is connected."""
+    projects = ", ".join(f"{key} ({repo})" for key, repo in JIRA_PROJECT_REPO_MAP.items())
+    log.info("Factory worker is running: projects %s, approvals in Slack channel %s", projects, SLACK_CHANNEL_ID)
+    if ideation:
+        log.info(
+            "Ideation bot is listening: Slack channel %s, model %s, %s allowed to chat",
+            ideation.channel_id, ideation.model, len(ideation.ideator_ids),
+        )
+    else:
+        log.info("Ideation bot is not running; an earlier log line says why")
 
 
 if __name__ == "__main__":
     init_db()
     log.info("Variables not passed to agents: %s", ", ".join(sorted(os.environ.keys() - agent_env().keys())))
     recover_interrupted_runs()
-    start_ideation()
+    ideation = start_ideation()
     threading.Thread(target=poll_loop, daemon=True).start()
-    SocketModeHandler(app, SLACK_APP_TOKEN).start()
+    SocketModeHandler(app, SLACK_APP_TOKEN).connect()
+    log_listening(ideation)
+    threading.Event().wait()  # everything runs in background threads

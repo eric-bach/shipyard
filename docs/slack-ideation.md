@@ -31,12 +31,15 @@ The app receives messages from every channel it is in and ignores all but the id
 
    ```bash
    SLACK_IDEAS_CHANNEL_ID=C0123456789
-   SLACK_IDEATOR_IDS=U0123456789,U9876543210   # leave out to allow only the approvers
+   # Leave out to allow only the approvers
+   SLACK_IDEATOR_IDS=U0123456789,U9876543210
    IDEATION_MODEL=claude-opus-5-6
    ```
 
 4. When no factory run is active, restart: `systemctl --user restart factory-worker.service`.
-5. The log should say `Ideation is on in Slack channel ...`. If it says `Ideation is off because it could not start`, the reason follows. The rest of the factory keeps working either way.
+5. Check the log with `journalctl --user -u factory-worker.service -n 50`. It should end with `Factory worker is running ...` and `Ideation bot is listening ...`. If ideation is off, an `Ideation is off because ...` line gives the reason. The rest of the factory keeps working either way.
+
+If a message in the channel logs `Unhandled request` for `message` or `app_mention`, Slack is set up correctly but ideation is off in the worker.
 
 ## 3. Check it before inviting others
 
