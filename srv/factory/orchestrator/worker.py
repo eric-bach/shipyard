@@ -17,6 +17,8 @@ from requests.auth import HTTPBasicAuth
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from ideation import Ideation
+
 load_dotenv("/srv/factory/orchestrator/.env")
 
 logging.basicConfig(
@@ -1793,9 +1795,49 @@ def poll_loop():
         time.sleep(POLL_INTERVAL)
 
 
+# --- Ideas ---
+def start_ideation() -> Ideation | None:
+    """Connect the ideas channel. It is optional, so a problem here must not stop the factory."""
+    channel_id = os.environ.get("SLACK_IDEAS_CHANNEL_ID", "").strip()
+    if not channel_id:
+        return None
+    
+    # The reply format is installed with the skill, so the two always match
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    schema_file = config_dir / "skills" / "factory-ideate" / "turn.schema.json"
+    ideators = {name.strip() for name in os.environ.get("SLACK_IDEATOR_IDS", "").split(",")} - {""}
+    
+    try:
+        ideation = Ideation(
+            app,
+            channel_id=channel_id,
+            ideator_ids=ideators or SLACK_APPROVER_IDS,
+            project_repos={key: REPOS_DIR / repo for key, repo in JIRA_PROJECT_REPO_MAP.items()},
+            checkouts_dir=WORKTREES_DIR,
+            db_path=DB_PATH,
+            schema=json.loads(schema_file.read_text(encoding="utf-8")),
+            model=os.environ.get("IDEATION_MODEL") or "claude-opus-5-6",
+            run_cli=run_cli,
+            repo_lock=repo_lock,
+            private_dirs=[Path(__file__).resolve().parent, REPOS_DIR.resolve()],
+        )
+    
+        ideation.register()
+        ideation.recover()
+    except Exception:
+        log.exception("Ideation is off because it could not start")
+    
+        return None
+    
+    log.info("Ideation is on in Slack channel %s", channel_id)
+    
+    return ideation
+
+
 if __name__ == "__main__":
     init_db()
     log.info("Variables not passed to agents: %s", ", ".join(sorted(os.environ.keys() - agent_env().keys())))
     recover_interrupted_runs()
+    start_ideation()
     threading.Thread(target=poll_loop, daemon=True).start()
     SocketModeHandler(app, SLACK_APP_TOKEN).start()
