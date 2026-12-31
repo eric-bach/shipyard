@@ -63,12 +63,12 @@ def format_brief(brief: dict) -> str:
     def bullets(items: list[str], mark: str = "-") -> str:
         return "\n".join(f"{mark} {item}" for item in items)
 
-    fields = [f"# {brief['title']}\n", "Issue Type: Feature", f"Priority: {brief['priority']}"]
+    fields = [f"# {brief['title']}\n", "- **Issue Type:** Feature", f"- **Priority:** {brief['priority']}"]
     if brief["component"]:
-        fields.append(f"Component: {brief['component']}")
+        fields.append(f"- **Component:** {brief['component']}")
     if brief["labels"]:
-        fields.append(f"Labels: {', '.join(brief['labels'])}")
-    fields += [f"Blocked By: [{b['key']}] {b['reason']}" for b in brief["blocked_by"]]
+        fields.append(f"- **Labels:** {', '.join(brief['labels'])}")
+    fields += [f"- **Blocked By:** [{b['key']}] {b['reason']}" for b in brief["blocked_by"]]
 
     areas = [f"{n}. {a['area']}\n{bullets(a['items'])}" for n, a in enumerate(brief["in_scope"], 1)]
     sections = [
