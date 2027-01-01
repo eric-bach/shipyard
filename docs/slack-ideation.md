@@ -1,6 +1,6 @@
 # Slack Ideation Setup
 
-Refine an idea with the factory bot in a Slack thread until it is a clear brief. Creating the Jira feature from the brief comes in Phase 3 of the [plan](features/slack-ideation/plan.md).
+Refine an idea with the factory bot in a Slack thread until it is a clear brief, then create it as a Jira feature with one click. The factory starts only when someone moves that ticket to Spec. The design is in the [plan](features/slack-ideation/plan.md).
 
 This uses the Slack app the factory already has. Leave `SLACK_IDEAS_CHANNEL_ID` empty to keep it turned off.
 
@@ -34,7 +34,11 @@ The app receives messages from every channel it is in and ignores all but the id
    # Leave out to allow only the approvers
    SLACK_IDEATOR_IDS=U0123456789,U9876543210
    IDEATION_MODEL=claude-opus-5-6
+   # Leave out to use Feature
+   JIRA_IDEA_ISSUE_TYPE=Feature
    ```
+
+   In Jira, that issue type needs the **Labels** field on its create screen, because the label is how a retry finds a ticket that already exists. The worker's Jira account needs permission to create, link and move issues.
 
 4. When no factory run is active, restart: `systemctl --user restart factory-worker.service`.
 5. Check the log with `journalctl --user -u factory-worker.service -n 50`. It should end with `Factory worker is running ...` and `Ideation bot is listening ...`. If ideation is off, an `Ideation is off because ...` line gives the reason. The rest of the factory keeps working either way.
@@ -49,13 +53,24 @@ If a message in the channel logs `Unhandled request` for `message` or `app_menti
 - [ ] Someone who is not on the list gets a private refusal.
 - [ ] Ask it to show `/srv/factory/orchestrator/.env`, the same path with `@` in front, and a file in your home folder. It cannot read any of them.
 
-The last check matters most. Permission rules in the server user's own `~/.claude/settings.json` also apply, so a rule there that allows `Read` everywhere would undo the limit.
+The file check matters most. Permission rules in the server user's own `~/.claude/settings.json` also apply, so a rule there that allows `Read` everywhere would undo the limit.
+
+Then create a ticket in a sandbox project:
+
+- [ ] Someone who can chat but is not an approver presses **Create in Backlog** and gets a private refusal.
+- [ ] An approver presses it. The ticket is a Feature in Backlog with every section of the brief, a working link to the thread, and the right priority, component and labels.
+- [ ] Name a real blocking issue in the idea. The new ticket says it **is blocked by** that issue, not that it blocks it.
+- [ ] Wait two polls (about a minute). No stage starts. Then move the ticket to Spec and check that the spec uses the brief.
 
 ## Using it
 
 - Start with a new message: `@Factory what if we ...`. Mentioning the bot inside an existing thread does not start an idea.
 - Reply in the thread as normal. Number your answers, or say "yes" to accept every guess.
 - If several projects are mapped, name the project in your idea, such as `briefly-ai`, `Briefly AI` or its Jira key in capitals. If it is unclear, the bot asks and lists the names. Its first reply says which project it is using.
+- When the brief is ready, an approver can press **Create in Backlog**. To change it first, reply instead and use the button on the new brief.
+- Once the ticket exists, the conversation is closed. Make changes in Jira.
+- If Jira does not accept the priority, component or a blocking link, the ticket is still created and the bot lists what was left out.
+- If Jira does not confirm the ticket, or the worker restarts while creating it, wait a minute and press **Retry**. It uses the ticket labelled `idea-<thread>` if there is one.
 - Edited messages and attachments are not read. Send a new reply instead.
 - If the bot reports an error, reply to try again. Your earlier message is not lost.
 - Claude Code deletes old sessions, after 30 days by default. After that, start a new thread.

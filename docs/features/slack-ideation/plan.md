@@ -100,21 +100,23 @@ Tasks and acceptance criteria are checked off as they are completed. A criterion
 **User Story:** As an approver, I want to turn an agreed brief into a Backlog ticket with one click, so that Spec starts from a well-defined feature.
 
 **Acceptance Criteria**
-- [ ] AC3.1: When a brief is ready, the thread shows it with a **Create in Backlog** button. Replying instead keeps refining it.
-- [ ] AC3.2: Only approvers can use the button.
+- [x] AC3.1: When a brief is ready, the thread shows it with a **Create in Backlog** button. Replying instead keeps refining it.
+- [x] AC3.2: Only approvers can use the button.
 - [ ] AC3.3: The ticket is a `Feature` in Backlog, containing every section of the brief and a link to the thread.
-- [ ] AC3.4: Double clicks and retries after an error or restart never create a second ticket.
-- [ ] AC3.5: A button from an older brief changes nothing and says it is out of date.
-- [ ] AC3.6: The thread gets the ticket link, and later replies there are told the idea is already in Jira.
+- [x] AC3.4: Double clicks and retries after an error or restart never create a second ticket.
+- [x] AC3.5: A button from an older brief changes nothing and says it is out of date.
+- [x] AC3.6: The thread gets the ticket link, and later replies there are told the idea is already in Jira.
 - [ ] AC3.7: No factory stage runs until the ticket is moved to Spec.
 - [ ] AC3.8: Priority, component, labels and "blocked by" links are set as Jira fields. If Jira does not accept one, such as an unknown component, the ticket is still created and the thread says what was left out.
 
 **Tasks**
-1. [ ] Add the button to the brief, which Phase 2 already stores with a `brief_version` and posts. Split long text to fit Slack's block limits; a large brief can exceed 10,000 characters. (AC3.1, AC3.5)
-2. [ ] Add `build_brief_adf()` in `ideation.py`, following the style of `build_phase_adf`, with the same section order as `format_brief()` in `try_it.py`. (AC3.3)
-3. [ ] Add `create_feature()` in `worker.py`. Label the ticket `idea-<thread_ts>`, and move it to Backlog with `transition_issue` if it starts elsewhere. Match the component and priority against the project's own lists before sending them, and add the "blocked by" links after the ticket exists. (AC3.3, AC3.7, AC3.8)
-4. [ ] Add the `factory_create_idea` handler. Claim the thread atomically (`draft` to `creating` to `created`). On a retry, look for the `idea-<thread_ts>` label before creating anything. If a request times out, ask the approver to check Jira before retrying, because Jira search can lag. (AC3.2, AC3.4–AC3.6)
-5. [ ] At startup, offer Retry for threads left in `creating`. (AC3.4)
+1. [x] Add the button to the brief, which Phase 2 already stores with a `brief_version` and posts. Split long text to fit Slack's block limits; a large brief can exceed 10,000 characters. (AC3.1, AC3.5)
+2. [x] Add `build_brief_adf()` in `ideation.py`, following the style of `build_phase_adf`, with the same section order as `format_brief()` in `try_it.py`. (AC3.3)
+3. [x] Add `create_feature()` in `worker.py`. Label the ticket `idea-<thread_ts>`, and move it to Backlog with `transition_issue` if it starts elsewhere. Match the component and priority against the project's own lists before sending them, and add the "blocked by" links after the ticket exists. (AC3.3, AC3.7, AC3.8)
+4. [x] Add the `factory_create_idea` handler. Claim the thread atomically (`open` to `creating` to `created`, or `unclear` when Jira did not confirm). On a retry, look for the `idea-<thread_ts>` label before creating anything. If a request times out, ask the approver to check Jira before retrying, because Jira search can lag. (AC3.2, AC3.4–AC3.6)
+5. [x] At startup, offer Retry for threads left in `creating`. (AC3.4)
+
+**Status:** the code is written and tested with Slack and Jira faked. AC3.3, AC3.7 and AC3.8 stay open until the sandbox checks in [slack-ideation.md](../../slack-ideation.md) pass. Atlassian's API description does not say which way a "Blocks" link points, so check that there too.
 
 ## Verification & Test Plan
 

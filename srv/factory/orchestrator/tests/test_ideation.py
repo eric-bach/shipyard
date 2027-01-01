@@ -9,12 +9,24 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import requests
 from slack_bolt import App, BoltRequest
 
 import ideation as ideation_module
-from ideation import Ideation, brief_text, clean_message, sections, split_text
+from ideation import (
+    CreateError,
+    CreateUnclear,
+    Ideation,
+    brief_text,
+    build_brief_adf,
+    clean_message,
+    sections,
+    split_text,
+)
 
 CHANNEL = "C_IDEAS"
+THREAD_URL = "https://slack.example.test/archives/C_IDEAS/p10"
+JIRA = "https://jira.example.test"
 SCHEMA_FILE = Path(__file__).resolve().parents[4] / ".agents/skills/factory-ideate/turn.schema.json"
 BRIEF = {
     "title": "Add <median>",
@@ -48,7 +60,11 @@ def ideas(monkeypatch, tmp_path):
         app = App(token="xoxb-test")
         client = Mock()
         # Bolt copies the client for each request, so replace its methods and not the client
-        for name in ("chat_postMessage", "chat_postEphemeral", "reactions_add", "reactions_remove"):
+        client.chat_getPermalink.return_value = {"permalink": THREAD_URL}
+        for name in (
+            "chat_postMessage", "chat_postEphemeral", "chat_update", "chat_getPermalink",
+            "reactions_add", "reactions_remove",
+        ):  # fmt: skip
             monkeypatch.setattr(app.client, name, getattr(client, name))
         settings = {
             "channel_id": CHANNEL,
@@ -61,6 +77,8 @@ def ideas(monkeypatch, tmp_path):
             "run_cli": Mock(return_value=output(turn())),
             "repo_lock": lambda path: threading.Lock(),
             "private_dirs": [Path("/srv/factory/orchestrator")],
+            "jira_url": JIRA,
+            "create_feature": Mock(return_value=("FAC-9", [])),
         }
         it = Ideation(app, **{**settings, **changes})
         it.ensure_checkout = Mock(return_value=tmp_path)
@@ -91,7 +109,10 @@ def settle(it):
 
 
 def posts(it):
-    return ["\n".join(b["text"]["text"] for b in c.kwargs["blocks"]) for c in it.client.chat_postMessage.call_args_list]
+    return [
+        "\n".join(b["text"]["text"] for b in c.kwargs["blocks"] if b["type"] == "section")
+        for c in it.client.chat_postMessage.call_args_list
+    ]
 
 
 def commands(it):
@@ -450,6 +471,338 @@ def test_replies_cannot_notify_the_channel(ideas):
     assert posts(it) == ["&lt;!channel> see <https://example.com|this>"]
 
 
+# --- Creating the Jira feature ---
+def button(it, index=-1):
+    """The button on one of the posted messages, if it has one."""
+    last = it.client.chat_postMessage.call_args_list[index].kwargs["blocks"][-1]
+    return last["elements"][0] if last["type"] == "actions" else None
+
+
+def click(it, pressed):
+    blocks = [*sections("the brief"), {"type": "actions", "elements": [pressed]}]
+    it.on_create({"user": {"id": "U_APPROVER"}, "actions": [pressed], "message": {"ts": "5.0", "blocks": blocks}})
+
+
+def private_replies(it):
+    return [c.kwargs["text"] for c in it.client.chat_postEphemeral.call_args_list]
+
+
+@pytest.fixture
+def briefed(ideas):
+    """An idea whose brief is waiting for an approver."""
+
+    def build(**changes):
+        it = ideas(**{"run_cli": Mock(return_value=output(turn("Ready", brief=BRIEF))), **changes})
+        send(it, "1.0", "idea")
+        return it
+
+    return build
+
+
+def test_button_creates_the_ticket(briefed):
+    it = briefed()
+    assert button(it)["text"]["text"] == "Create in Backlog"
+    assert button(it, 0) is None  # only the brief has one
+
+    click(it, button(it))
+
+    it.create_feature.assert_called_once_with("FAC", BRIEF, build_brief_adf(BRIEF, THREAD_URL), "idea-1.0")
+    link = f"*<{JIRA}/browse/FAC-9|FAC-9: Add &lt;median&gt;>*"
+    assert link in posts(it)[-1]
+    assert "Please check" not in posts(it)[-1]
+    update = it.client.chat_update.call_args.kwargs
+    assert update["ts"] == "5.0"
+    assert [b["type"] for b in update["blocks"]] == ["section", "section"]
+    assert link in update["blocks"][-1]["text"]["text"]
+
+
+def test_ticket_notes_are_shown_in_the_thread(briefed):
+    it = briefed(create_feature=Mock(return_value=("FAC-9", ["Component '<x>' was left out"])))
+    it.client.chat_update.side_effect = RuntimeError("Slack is down")  # not a reason to fail
+    click(it, button(it))
+    assert "Please check:\n• Component '&lt;x&gt;' was left out" in posts(it)[-1]
+
+
+def test_double_click_creates_one_ticket(briefed):
+    started, finish = threading.Event(), threading.Event()
+
+    def create(*args):
+        started.set()
+        assert finish.wait(5)
+        return "FAC-9", []
+
+    it = briefed(create_feature=Mock(side_effect=create))
+    pressed = button(it)
+    first = threading.Thread(target=click, args=(it, pressed))
+    first.start()
+    assert started.wait(5)
+    click(it, pressed)
+    send(it, "2.0", "one more thing", thread="1.0")
+    finish.set()
+    first.join(5)
+    click(it, pressed)
+
+    assert it.create_feature.call_count == 1
+    assert len(commands(it)) == 1
+    assert "already being created" in private_replies(it)[0]
+    assert "already in Jira as" in private_replies(it)[1]
+    assert any("didn't use this reply" in post for post in posts(it))
+
+
+def test_old_button_changes_nothing(briefed):
+    it = briefed()
+    old = button(it)
+    send(it, "2.0", "change it", thread="1.0")
+    click(it, old)
+    it.create_feature.assert_not_called()
+    assert "out of date" in private_replies(it)[0]
+    click(it, button(it))
+    it.create_feature.assert_called_once()
+
+
+def test_button_waits_while_a_reply_is_being_answered(briefed):
+    it = briefed()
+    it._active.add("1.0")
+    click(it, button(it))
+    it.create_feature.assert_not_called()
+    assert "newer reply" in private_replies(it)[0]
+
+
+def test_replies_after_creation_are_told_about_the_ticket(briefed):
+    it = briefed()
+    click(it, button(it))
+    send(it, "2.0", "also add dark mode", thread="1.0")
+    assert len(commands(it)) == 1
+    assert "already in Jira as" in posts(it)[-1] and "FAC-9" in posts(it)[-1]
+
+
+@pytest.mark.parametrize(
+    "error, message",
+    [(CreateError("Jira answered 400. bad <field>"), "bad &lt;field&gt;"), (OSError("secret /srv/x"), "something went wrong")],
+)
+def test_refused_ticket_can_be_retried_or_refined(briefed, error, message):
+    it = briefed(create_feature=Mock(side_effect=[error, ("FAC-9", [])]))
+    click(it, button(it))
+    assert message in posts(it)[-1] and "secret" not in posts(it)[-1]
+    retry = button(it)
+    assert retry["text"]["text"] == "Retry"
+
+    send(it, "2.0", "change it", thread="1.0")  # the conversation is still open
+    assert len(commands(it)) == 2
+    click(it, retry)
+    assert "out of date" in private_replies(it)[0]
+    click(it, button(it))
+    assert it.thread("1.0")["issue_key"] == "FAC-9"
+
+
+def test_unclear_result_asks_to_check_before_retrying(briefed):
+    errors = [CreateUnclear("Jira did not confirm the ticket"), OSError("search failed"), ("FAC-9", [])]
+    it = briefed(create_feature=Mock(side_effect=errors))
+    click(it, button(it))
+    assert "look for the label `idea-1.0`" in posts(it)[-1]
+
+    # The ticket may hold this brief, so the brief must not change, even after another failure
+    for ts in ("2.0", "3.0"):
+        send(it, ts, "change it", thread="1.0")
+        assert "don't know yet" in posts(it)[-1]
+        click(it, button(it, 2))
+    assert len(commands(it)) == 1
+    assert it.thread("1.0")["state"] == "created"
+
+
+def test_restart_while_creating_offers_a_retry(briefed, ideas):
+    before = briefed()
+    before._update_thread("1.0", state="creating")
+
+    after = ideas()
+    after.recover()
+    after.create_feature.assert_not_called()
+    assert "worker restarted" in posts(after)[0]
+    click(after, button(after))
+    assert after.thread("1.0")["state"] == "created"
+
+    again = ideas()
+    again.recover()
+    assert posts(again) == []
+
+
+def adf_lines(node):
+    """The text of each heading and paragraph."""
+    if node["type"] in ("heading", "paragraph"):
+        return ["".join(child["text"] for child in node["content"])]
+    return [line for child in node["content"] for line in adf_lines(child)]
+
+
+def test_description_has_every_section():
+    brief = {
+        **BRIEF,
+        "background": "One.\n\nTwo (https://a.example.test/x).",
+        "dependencies": ["A key"],
+        "assumptions_and_open_questions": ["Assumption: fine"],
+    }
+    doc = build_brief_adf(brief, THREAD_URL)
+    assert adf_lines(doc) == [
+        "Refined in this Slack thread",
+        "Background & Problem Statement", "One.", "Two (https://a.example.test/x).",
+        "Objective", "Add it.",
+        "In Scope", "1. Library", "One", "Two",
+        "Out of Scope", "Mean: exists",
+        "Dependencies & Prerequisites", "Blocked by FAC-1: Needed first", "A key",
+        "Success Criteria", "Works",
+        "Assumptions & Open Questions", "Assumption: fine",
+    ]  # fmt: skip
+    for url in (THREAD_URL, "https://a.example.test/x"):
+        assert json.dumps({"href": url}) in json.dumps(doc)
+
+
+def test_description_leaves_out_empty_sections():
+    lines = adf_lines(build_brief_adf({**BRIEF, "blocked_by": []}, THREAD_URL))
+    assert "Dependencies & Prerequisites" not in lines and "Assumptions & Open Questions" not in lines
+
+
+class FakeJira:
+    """Answers the requests that creating a feature makes, and records what was posted."""
+
+    def __init__(self):
+        self.posted = []
+        self.found = []
+        self.status = "Backlog"
+        self.create = (201, {"key": "FAC-9"})
+        self.link_status = 201
+        self.types = [{"id": "1", "name": "Bug"}, {"id": "2", "name": "Feature"}]
+        self.fields = [
+            {"fieldId": "labels"},
+            {"fieldId": "priority", "allowedValues": [{"id": "20", "name": "High"}]},
+            {"fieldId": "components", "allowedValues": [{"id": "30", "name": "Maths"}]},
+        ]
+
+    @staticmethod
+    def answer(status, body):
+        resp = requests.Response()
+        resp.status_code = status
+        resp._content = json.dumps(body).encode()
+        return resp
+
+    def get(self, url, params=None, **kwargs):
+        path = url.removeprefix(f"{JIRA}/rest/api/3/")
+        if path == "search/jql":
+            assert params["jql"] == 'project = "FAC" AND labels = "idea-1.0"'
+            return self.answer(200, {"issues": self.found})
+        bodies = {
+            "issue/createmeta/FAC/issuetypes": {"issueTypes": self.types},
+            "issue/createmeta/FAC/issuetypes/2": {"fields": self.fields},
+            "issue/FAC-9/transitions": {"transitions": [{"id": "7", "to": {"name": "Backlog"}}]},
+            "issue/FAC-9": {"fields": {"status": {"name": self.status}}},
+        }
+        if path.endswith("transitions") and self.status == "Backlog":
+            return self.answer(200, {"transitions": []})  # Jira does not offer the current status
+        return self.answer(200, bodies[path])
+
+    def post(self, url, json=None, **kwargs):
+        path = url.removeprefix(f"{JIRA}/rest/api/3/")
+        self.posted.append((path, json))
+        if path == "issue":
+            if isinstance(self.create, Exception):
+                raise self.create
+            return self.answer(*self.create)
+        return self.answer(self.link_status if path == "issueLink" else 204, {})
+
+    def sent(self, path):
+        return [body for posted, body in self.posted if posted == path]
+
+
+@pytest.fixture
+def jira(monkeypatch, worker):
+    fake = FakeJira()
+    monkeypatch.setattr(worker.requests, "get", fake.get)
+    monkeypatch.setattr(worker.requests, "post", fake.post)
+    return fake
+
+
+def create(worker, **changes):
+    return worker.create_feature("FAC", {**BRIEF, **changes}, {"type": "doc"}, "idea-1.0")
+
+
+def test_ticket_fields_and_links(worker, jira):
+    assert create(worker, component="maths", title="Add\nmedian") == ("FAC-9", [])
+    assert jira.sent("issue") == [
+        {
+            "fields": {
+                "project": {"key": "FAC"},
+                "issuetype": {"id": "2"},
+                "summary": "Add median",
+                "description": {"type": "doc"},
+                "labels": ["idea-1.0", "maths"],
+                "priority": {"id": "20"},
+                "components": [{"id": "30"}],
+            }
+        }
+    ]
+    assert jira.sent("issueLink") == [
+        {"type": {"name": "Blocks"}, "inwardIssue": {"key": "FAC-1"}, "outwardIssue": {"key": "FAC-9"}}
+    ]
+    assert jira.sent("issue/FAC-9/transitions") == []
+
+
+def test_ticket_that_starts_elsewhere_moves_to_backlog(worker, jira):
+    jira.status = "To Do"
+    assert create(worker) == ("FAC-9", [])
+    assert jira.sent("issue/FAC-9/transitions") == [{"transition": {"id": "7"}}]
+
+
+@pytest.mark.parametrize("failure", [Mock(return_value=False), Mock(side_effect=requests.Timeout())])
+def test_ticket_that_cannot_move_is_reported(monkeypatch, worker, jira, failure):
+    monkeypatch.setattr(worker, "transition_issue", failure)
+    key, notes = create(worker)
+    assert key == "FAC-9"
+    assert "could not move it to Backlog" in notes[0]
+
+
+def test_what_jira_does_not_accept_is_left_out(worker, jira):
+    jira.fields = [f for f in jira.fields if f["fieldId"] != "priority"]
+    jira.link_status = 404
+    key, notes = create(worker, component="Unknown")
+    assert key == "FAC-9"
+    assert not {"priority", "components"} & set(jira.sent("issue")[0]["fields"])
+    assert [note.split(",")[0] for note in notes] == [
+        "Priority 'High' was left out",
+        "Component 'Unknown' was left out",
+        "I could not add the link 'is blocked by FAC-1'.",
+    ]
+
+
+@pytest.mark.parametrize("status", ["Backlog", "Spec"])
+def test_retry_uses_the_ticket_that_exists(worker, jira, status):
+    jira.found = [{"key": "FAC-9", "fields": {"status": {"name": status}}}]
+    key, notes = create(worker)
+    assert key == "FAC-9"
+    assert [path for path, _ in jira.posted] == ["issueLink"]  # neither created nor moved
+    assert ("It is in Spec, not Backlog." in notes) == (status == "Spec")
+
+
+@pytest.mark.parametrize("answer", [requests.Timeout(), requests.ConnectionError(), (502, {}), (201, {})])
+def test_unconfirmed_ticket_is_unclear(worker, jira, answer):
+    jira.create = answer
+    with pytest.raises(CreateUnclear):
+        create(worker)
+
+
+def test_refused_ticket_gives_jiras_reason(worker, jira):
+    jira.create = (400, {"errorMessages": [], "errors": {"customfield_1": "Team is required."}})
+    with pytest.raises(CreateError, match="customfield_1: Team is required."):
+        create(worker)
+
+
+def test_ticket_needs_the_issue_type_and_labels(monkeypatch, worker, jira):
+    jira.fields = []
+    with pytest.raises(CreateError, match="Labels"):
+        create(worker)
+    monkeypatch.setattr(worker, "JIRA_IDEA_ISSUE_TYPE", "Epic")
+    with pytest.raises(CreateError, match="no issue type Epic.*bug, feature"):
+        create(worker)
+    assert jira.posted == []
+
+
 # --- Connecting to the worker ---
 @pytest.fixture
 def installed_skill(monkeypatch, tmp_path, worker):
@@ -486,9 +839,19 @@ def test_on_with_a_channel(monkeypatch, worker, installed_skill):
     it = worker.start_ideation()
     assert len(worker.app._listeners) == 2
     assert it.ideator_ids == {"U_APPROVER"}
+    assert it.create_feature is worker.create_feature
     assert it.project_repos == {"FAC": worker.REPOS_DIR / "sandbox"}
     monkeypatch.setenv("SLACK_IDEATOR_IDS", "U1, U2")
     assert worker.start_ideation().ideator_ids == {"U1", "U2"}
+
+
+def test_button_reaches_the_ideation_bot(monkeypatch, worker, caplog):
+    body = {"actions": []}
+    worker.handle_create_idea(Mock(), body)
+    assert "ideation is off" in caplog.text
+    monkeypatch.setattr(worker, "ideation", Mock())
+    worker.handle_create_idea(Mock(), body)
+    worker.ideation.on_create.assert_called_once_with(body)
 
 
 def test_a_missing_skill_does_not_stop_the_factory(worker, installed_skill, caplog):

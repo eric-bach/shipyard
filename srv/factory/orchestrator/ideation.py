@@ -40,10 +40,19 @@ MAX_CONCURRENT_TURNS = 2
 # Slack allows 3,000 characters in a section. Escaping happens first, so this is the final length.
 SECTION_LIMIT = 2900
 WORKING_EMOJI = "hourglass_flowing_sand"
+CREATE_ACTION = "factory_create_idea"  # handled in worker.py
 
 
 class TurnError(Exception):
     """A turn failed. The message is shown in the thread."""
+
+
+class CreateError(Exception):
+    """Jira refused, so there is no ticket. The message is shown in the thread."""
+
+
+class CreateUnclear(Exception):
+    """Jira did not answer properly, so the ticket may or may not exist."""
 
 
 # --- Text helpers ---
@@ -110,6 +119,55 @@ def brief_text(brief: dict) -> str:
     return "\n".join(fields) + "".join(f"\n\n*{escape(name)}*\n{text}" for name, text in parts if text)
 
 
+def build_brief_adf(brief: dict, thread_url: str) -> dict:
+    """The Jira description, with the same sections as `brief_text`."""
+
+    def text(value: str) -> list[dict]:
+        """Jira only makes an address clickable if it is marked as a link."""
+        nodes = []
+        for piece in re.split(r"(https?://[^\s<>()]*[^\s<>().,;:!?'\"])", value):
+            if piece:
+                node = {"type": "text", "text": piece}
+                if piece.startswith(("http://", "https://")):
+                    node["marks"] = [{"type": "link", "attrs": {"href": piece}}]
+                nodes.append(node)
+        return nodes
+
+    def paragraph(value: str) -> dict:
+        return {"type": "paragraph", "content": text(value)}
+
+    def paragraphs(value: str) -> list[dict]:
+        return [paragraph(part.strip()) for part in re.split(r"\n\s*\n", value) if part.strip()]
+
+    def heading(value: str, level: int) -> dict:
+        return {"type": "heading", "attrs": {"level": level}, "content": [{"type": "text", "text": value}]}
+
+    def bullets(items: list[str]) -> list[dict]:
+        entries = [{"type": "listItem", "content": [paragraph(item)]} for item in items]
+        return [{"type": "bulletList", "content": entries}] if entries else []
+
+    scope = []
+    for n, area in enumerate(brief["in_scope"], 1):
+        scope += [heading(f"{n}. {area['area']}", 3), *bullets(area["items"])]
+    # Jira links have no room for the reason, so it is kept here
+    blockers = [f"Blocked by {b['key']}: {b['reason']}" for b in brief["blocked_by"]]
+    parts = [
+        ("Background & Problem Statement", paragraphs(brief["background"])),
+        ("Objective", paragraphs(brief["objective"])),
+        ("In Scope", scope),
+        ("Out of Scope", bullets(brief["out_of_scope"])),
+        ("Dependencies & Prerequisites", bullets(blockers + brief["dependencies"])),
+        ("Success Criteria", bullets(brief["success_criteria"])),
+        ("Assumptions & Open Questions", bullets(brief["assumptions_and_open_questions"])),
+    ]
+    link = {"type": "text", "text": "Slack thread", "marks": [{"type": "link", "attrs": {"href": thread_url}}]}
+    content = [{"type": "paragraph", "content": [{"type": "text", "text": "Refined in this "}, link]}]
+    for name, blocks in parts:
+        if blocks:
+            content += [heading(name, 2), *blocks]
+    return {"type": "doc", "version": 1, "content": content}
+
+
 class Ideation:
     def __init__(
         self,
@@ -125,6 +183,8 @@ class Ideation:
         run_cli: Callable[[list[str], Path, int], tuple[int, str, str]],
         repo_lock: Callable[[Path], threading.Lock],
         private_dirs: list[Path],
+        jira_url: str,
+        create_feature: Callable[[str, dict, dict, str], tuple[str, list[str]]],
     ):
         self.app = app
         self.channel_id = channel_id
@@ -136,6 +196,9 @@ class Ideation:
         self.model = model
         self.run_cli = run_cli
         self.repo_lock = repo_lock
+        self.jira_url = jira_url
+        # Takes the project key, brief, description and label. Returns the issue key and any notes.
+        self.create_feature = create_feature
         # Two slashes mark an absolute path in Claude's permission rules
         self.denied_tools = [*DENIED_TOOLS, *(f"Read(//{d.as_posix().lstrip('/')}/**)" for d in private_dirs)]
 
@@ -163,7 +226,8 @@ class Ideation:
                 thread_ts TEXT PRIMARY KEY,
                 project_key TEXT, -- NULL until we know which project the idea is for
                 session_id TEXT, -- NULL until the first turn succeeds
-                state TEXT NOT NULL DEFAULT 'open', -- open | needs_project
+                state TEXT NOT NULL DEFAULT 'open',
+                    -- open | needs_project | creating | unclear (may be in Jira) | created
                 brief TEXT, -- the latest brief, as JSON
                 brief_version INTEGER NOT NULL DEFAULT 0,
                 issue_key TEXT,
@@ -230,8 +294,8 @@ class Ideation:
         if not self.thread(thread_ts) or not self._allowed(event):
             return
         text = clean_message(event.get("text", ""))
-        if text and self._save_message(event, thread_ts, text):
-            self.start(thread_ts)
+        if text and self._save_message(event, thread_ts, text) and not self.start(thread_ts):
+            self._post(thread_ts, self._closed_text(self.thread(thread_ts)))
 
     @staticmethod
     def _from_person(event: dict) -> bool:
@@ -251,12 +315,12 @@ class Ideation:
         )
         return False
 
-    def _post(self, thread_ts: str, text: str):
+    def _post(self, thread_ts: str, text: str, button: dict | None = None):
         self.app.client.chat_postMessage(
             channel=self.channel_id,
             thread_ts=thread_ts,
             text=text[:SECTION_LIMIT],  # used for notifications
-            blocks=sections(text),
+            blocks=sections(text) + ([{"type": "actions", "elements": [button]}] if button else []),
             unfurl_links=False,
             unfurl_media=False,
         )
@@ -270,24 +334,38 @@ class Ideation:
             log.warning("Could not update the reaction on %s: %s", ts, exc)
 
     # --- Running turns ---
-    def start(self, thread_ts: str):
-        """Answer the thread's waiting messages in the background, unless that is already happening."""
+    def start(self, thread_ts: str) -> bool:
+        """Answer the thread's waiting messages in the background, unless that is already happening.
+
+        Returns False if the idea has gone to Jira, so the conversation is over.
+        """
         with self._lock:
             if thread_ts in self._active:
-                return  # the current runner picks up new messages before it stops
+                return True  # the current runner picks up new messages before it stops
+            if self.thread(thread_ts)["state"] in ("creating", "unclear", "created"):
+                return False
             self._active.add(thread_ts)
         threading.Thread(target=self._run_thread, args=(thread_ts,), daemon=True).start()
+        return True
 
     def recover(self):
         """At startup, answer anything a restart cut off."""
         rows, _ = self._query(
             """
             SELECT DISTINCT thread_ts FROM idea_messages JOIN idea_threads USING (thread_ts)
-            WHERE done = 0 AND state != 'needs_project'
+            WHERE done = 0 AND state = 'open'
             """
         )
         for row in rows:
             self.start(row["thread_ts"])
+
+        rows, _ = self._query("SELECT thread_ts FROM idea_threads WHERE state = 'creating'")
+        for row in rows:
+            self._update_thread(row["thread_ts"], state="unclear")
+            try:
+                self._post_unclear(self.thread(row["thread_ts"]), "the worker restarted while creating the ticket")
+            except Exception:
+                log.exception("Could not offer a retry in idea thread %s", row["thread_ts"])
 
     def _run_thread(self, thread_ts: str):
         tried: set[str] = set()
@@ -333,7 +411,8 @@ class Ideation:
                     "UPDATE idea_threads SET brief = ?, brief_version = brief_version + 1 WHERE thread_ts = ?",
                     (json.dumps(turn["brief"]), thread_ts),
                 )
-                self._post(thread_ts, brief_text(turn["brief"]))
+                button = self._create_button(self.thread(thread_ts), "Create in Backlog")
+                self._post(thread_ts, brief_text(turn["brief"]), button)
             for message in messages:
                 self._query("UPDATE idea_messages SET done = 1 WHERE ts = ?", (message["ts"],))
         except Exception as exc:
@@ -347,6 +426,118 @@ class Ideation:
         finally:
             self._show_working(newest, False)
 
+    # --- Creating the Jira feature ---
+    @staticmethod
+    def _create_button(thread: dict, label: str) -> dict:
+        value = {"thread_ts": thread["thread_ts"], "brief_version": thread["brief_version"]}
+        return {
+            "type": "button",
+            "text": {"type": "plain_text", "text": label},
+            "action_id": CREATE_ACTION,
+            "value": json.dumps(value),
+        }
+
+    def _issue_link(self, thread: dict) -> str:
+        title = escape(json.loads(thread["brief"])["title"])
+        return f"*<{self.jira_url}/browse/{thread['issue_key']}|{thread['issue_key']}: {title}>*"
+
+    def _closed_text(self, thread: dict) -> str:
+        """Why a reply was not answered."""
+        if thread["state"] == "created":
+            return (
+                f":information_source: This idea is already in Jira as {self._issue_link(thread)}. "
+                "Make changes there, or start a new thread for another idea."
+            )
+        if thread["state"] == "unclear":
+            return (
+                ":information_source: I don't know yet whether this idea reached Jira, so I can't change the brief. "
+                "An approver needs to press *Retry* first."
+            )
+        return ":information_source: The ticket is being created from the last brief, so I didn't use this reply."
+
+    def _post_unclear(self, thread: dict, reason: str):
+        title = escape(json.loads(thread["brief"])["title"])
+        text = (
+            f":warning: {reason[:1].upper()}{reason[1:]}, so I don't know whether *{title}* is in Jira.\n"
+            f"Wait a minute, then look for the label `{self._label(thread)}` in Jira. New tickets can take a moment to "
+            "appear in search. Then press *Retry*: it uses the ticket if it finds one, and creates it if not."
+        )
+        self._post(thread["thread_ts"], text, self._create_button(thread, "Retry"))
+
+    @staticmethod
+    def _label(thread: dict) -> str:
+        """Marks the ticket as this thread's, so a retry can find it."""
+        return f"idea-{thread['thread_ts']}"
+
+    def _claim_create(self, thread_ts: str, brief_version: int) -> tuple[dict | None, str]:
+        """Reserve the thread for one click. Returns it as it was before, or None and the reason."""
+        with self._lock:  # also stops a turn from starting
+            thread = self.thread(thread_ts)
+            if not thread:
+                return None, "I no longer have this idea. Start a new thread."
+            if thread["state"] == "created":
+                return None, f"This idea is already in Jira as {self._issue_link(thread)}."
+            if thread["state"] == "creating":
+                return None, "The ticket is already being created."
+            if thread_ts in self._active:
+                return None, "I'm still answering a newer reply, which may change the brief. Try again after that."
+            if thread["brief_version"] != brief_version:
+                return None, "This brief is out of date, so nothing was created. Use the newest one in the thread."
+            self._update_thread(thread_ts, state="creating")
+            return thread, ""
+
+    def on_create(self, body: dict):
+        """The worker has already checked that an approver clicked."""
+        data = json.loads(body["actions"][0]["value"])
+        thread_ts = data["thread_ts"]
+        thread, refusal = self._claim_create(thread_ts, data["brief_version"])
+        if not thread:
+            self.app.client.chat_postEphemeral(
+                channel=self.channel_id,
+                user=body["user"]["id"],
+                thread_ts=thread_ts,
+                text=f":information_source: {refusal}",
+            )
+            return
+
+        try:
+            brief = json.loads(thread["brief"])
+            url = self.app.client.chat_getPermalink(channel=self.channel_id, message_ts=thread_ts)["permalink"]
+            issue_key, notes = self.create_feature(
+                thread["project_key"], brief, build_brief_adf(brief, url), self._label(thread)
+            )
+        except CreateUnclear as exc:
+            log.exception("Idea thread %s may or may not be in Jira", thread_ts)
+            self._update_thread(thread_ts, state="unclear")
+            self._post_unclear(thread, str(exc))
+            return
+        except Exception as exc:
+            log.exception("Could not create the ticket for idea thread %s", thread_ts)
+            # Nothing new was created, but an earlier attempt may still be unclear
+            self._update_thread(thread_ts, state=thread["state"])
+            reason = escape(str(exc)) if isinstance(exc, CreateError) else "something went wrong; the worker log has details"
+            self._post(thread_ts, f":x: I couldn't create the ticket: {reason}", self._create_button(thread, "Retry"))
+            return
+
+        self._update_thread(thread_ts, state="created", issue_key=issue_key)
+        link = self._issue_link(self.thread(thread_ts))
+        log.info("Idea thread %s is now %s", thread_ts, issue_key)
+        self._replace_button(body, f":white_check_mark: In Jira as {link}")
+        text = f":white_check_mark: {link} is in Jira. Move it to `Spec` when you want the factory to start."
+        if notes:
+            text += "\n\n:warning: Please check:\n" + "\n".join(f"• {escape(note)}" for note in notes)
+        self._post(thread_ts, text)
+
+    def _replace_button(self, body: dict, note: str):
+        """Swap the clicked button for a note. The ticket exists by now, so a failure here is not a problem."""
+        try:
+            message = body["message"]
+            blocks = [b for b in message["blocks"] if b["type"] != "actions"] + sections(note)
+            self.app.client.chat_update(channel=self.channel_id, ts=message["ts"], text=note, blocks=blocks)
+        except Exception as exc:
+            log.warning("Could not replace the button: %s", exc)
+
+    # --- Projects and checkouts ---
     def _find_project(self, messages: list[dict]) -> str | None:
         """The project named in the newest message that names exactly one."""
         if len(self.project_repos) == 1:
