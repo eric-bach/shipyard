@@ -154,7 +154,7 @@ def test_agy_warns_that_it_cannot_limit_tools(command, caplog):
 
 
 # --- Slack approvers ---
-BUTTONS = ("factory_approve", "factory_reject", "factory_retry", "factory_send_back")
+BUTTONS = ("factory_approve", "factory_reject", "factory_retry", "factory_send_back", "factory_create_idea")
 ACTIONS = (*BUTTONS, "factory_reject_modal")
 
 
@@ -205,6 +205,23 @@ def test_other_users_are_refused_privately(send, slack, caplog, action):
     assert private_reply.call_args.kwargs["user"] == "U_OTHER"
     slack.assert_not_called()
     assert f"Refused {action} by U_OTHER on FAC-1 (Phase 2)" in caplog.text
+
+
+def test_refusal_appears_where_the_button_was_clicked(monkeypatch, worker):
+    private_reply = Mock()
+    monkeypatch.setattr(worker.app.client, "chat_postEphemeral", private_reply)
+    value = json.dumps({"thread_ts": "1.0", "brief_version": 1})
+    body = {
+        "type": "block_actions",
+        "team": {"id": "T_TEST"},
+        "user": {"id": "U_OTHER"},
+        "channel": {"id": "C_IDEAS"},
+        "message": {"ts": "2.0", "thread_ts": "1.0"},
+        "actions": [{"type": "button", "action_id": "factory_create_idea", "value": value}],
+    }
+    worker.app.dispatch(BoltRequest(mode="socket_mode", body=body))
+    assert private_reply.call_args.kwargs["channel"] == "C_IDEAS"
+    assert private_reply.call_args.kwargs["thread_ts"] == "1.0"
 
 
 def test_approver_ids_are_read_from_a_list(worker):

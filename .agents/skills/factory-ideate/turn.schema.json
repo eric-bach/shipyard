@@ -14,7 +14,7 @@
     },
     "questions": {
       "type": "array",
-      "maxItems": 5,
+      "maxItems": 3,
       "description": "Every question still open, including unanswered ones under their original number.",
       "items": {
         "type": "object",
@@ -95,7 +95,7 @@
             },
             "labels": {
               "type": "array",
-              "maxItems": 6,
+              "maxItems": 4,
               "items": {
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9-]*$"
@@ -126,11 +126,13 @@
             "background": {
               "type": "string",
               "minLength": 1,
-              "description": "Background & Problem Statement. Paragraphs separated by blank lines."
+              "description": "Background & Problem Statement. Paragraphs separated by blank lines.",
+              "maxLength": 900
             },
             "objective": {
               "type": "string",
-              "minLength": 1
+              "minLength": 1,
+              "maxLength": 400
             },
             "in_scope": {
               "type": "array",
@@ -153,10 +155,12 @@
                     "items": {
                       "type": "string",
                       "minLength": 1
-                    }
+                    },
+                    "maxItems": 4
                   }
                 }
-              }
+              },
+              "maxItems": 3
             },
             "out_of_scope": {
               "type": "array",
@@ -165,7 +169,8 @@
               "items": {
                 "type": "string",
                 "minLength": 1
-              }
+              },
+              "maxItems": 5
             },
             "dependencies": {
               "type": "array",
@@ -173,7 +178,8 @@
               "items": {
                 "type": "string",
                 "minLength": 1
-              }
+              },
+              "maxItems": 5
             },
             "success_criteria": {
               "type": "array",
@@ -181,7 +187,9 @@
               "items": {
                 "type": "string",
                 "minLength": 1
-              }
+              },
+              "maxItems": 4,
+              "description": "High-level outcomes, not detailed acceptance criteria."
             },
             "assumptions_and_open_questions": {
               "type": "array",
@@ -189,7 +197,8 @@
               "items": {
                 "type": "string",
                 "minLength": 1
-              }
+              },
+              "maxItems": 4
             }
           }
         }

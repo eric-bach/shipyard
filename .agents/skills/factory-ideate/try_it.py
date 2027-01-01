@@ -49,6 +49,11 @@ def run_turn(claude: str, model: str, prompt: str, session: list[str], cwd: Path
     return data
 
 
+def no_attachments(text: str) -> str:
+    """Claude Code attaches the file after an "@", even one its Read rules do not allow."""
+    return text.replace("@", "＠")
+
+
 def show(turn: dict):
     print(f"\n{turn['reply']}\n")
     for q in turn["questions"]:
@@ -110,7 +115,7 @@ def main():
         shutil.copytree(SKILL_DIR, clone / ".claude" / "skills" / "factory-ideate", dirs_exist_ok=True)
 
         session_id = str(uuid.uuid4())
-        session, prompt = ["--session-id", session_id], f"/factory-ideate {args.idea}"
+        session, prompt = ["--session-id", session_id], f"/factory-ideate {no_attachments(args.idea)}"
         while True:
             print("\n(thinking...)", flush=True)
             try:
@@ -127,7 +132,7 @@ def main():
             if not message:
                 break
             # The fixed first line stops a message such as "/clear" from running as a command
-            session, prompt = ["--resume", session_id], f"Reply from the Slack thread:\n{message}"
+            session, prompt = ["--resume", session_id], f"Reply from the Slack thread:\n{no_attachments(message)}"
     finally:
         remove_clone(tmp)
 

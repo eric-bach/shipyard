@@ -22,6 +22,7 @@ os.environ.update(
         "JIRA_USERNAME": "factory@example.test",
         "JIRA_API_TOKEN": "test-jira-token",
         "JIRA_PROJECT_REPO_MAP": '{"FAC": "sandbox"}',
+        "JIRA_IDEA_ISSUE_TYPE": "",
         "SLACK_BOT_TOKEN": "xoxb-test",
         "SLACK_APP_TOKEN": "xapp-test",
         "SLACK_CHANNEL_ID": "C_TEST",

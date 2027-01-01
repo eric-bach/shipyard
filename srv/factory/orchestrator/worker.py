@@ -17,6 +17,8 @@ from requests.auth import HTTPBasicAuth
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from ideation import CreateError, CreateUnclear, Ideation
+
 load_dotenv("/srv/factory/orchestrator/.env")
 
 logging.basicConfig(
@@ -36,6 +38,8 @@ JIRA_URL = os.environ["JIRA_URL"].rstrip("/")  # links for people
 JIRA_API_URL = jira_api_url(JIRA_URL, os.environ.get("JIRA_CLOUD_ID"))
 JIRA_AUTH = HTTPBasicAuth(os.environ["JIRA_USERNAME"], os.environ["JIRA_API_TOKEN"])
 JIRA_PROJECT_REPO_MAP: dict[str, str] = json.loads(os.environ["JIRA_PROJECT_REPO_MAP"])
+JIRA_IDEA_ISSUE_TYPE = os.environ.get("JIRA_IDEA_ISSUE_TYPE") or "Feature"
+IDEA_STATUS = "Backlog"  # has no stage file, so the factory waits until someone moves the ticket
 
 SLACK_BOT_TOKEN = os.environ["SLACK_BOT_TOKEN"]
 SLACK_APP_TOKEN = os.environ["SLACK_APP_TOKEN"]
@@ -63,6 +67,7 @@ POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL_SECONDS", "30"))
 app = App(token=SLACK_BOT_TOKEN)
 db_lock = threading.Lock()
 _repo_locks: dict[str, threading.Lock] = {}
+ideation: Ideation | None = None  # set at startup if the ideas channel is configured
 
 
 # --- SQLite State ---
@@ -428,6 +433,128 @@ def create_subtask(parent_key: str, project_key: str, summary: str, description:
     resp = requests.post(url, auth=JIRA_AUTH, json=payload, timeout=15)
     resp.raise_for_status()
     return resp.json()["key"]
+
+
+def jira_error(resp: requests.Response) -> str:
+    """Jira's own explanation, such as a required field that is missing."""
+    try:
+        data = resp.json()
+        reasons = [*data.get("errorMessages", []), *(f"{k}: {v}" for k, v in data.get("errors", {}).items())]
+    except (ValueError, AttributeError):
+        reasons = []
+    return f"Jira answered {resp.status_code}. {' '.join(reasons)}".strip()[:500]
+
+
+def feature_fields(project_key: str) -> tuple[str, dict[str, dict]]:
+    """The ID of the idea issue type, and the fields Jira accepts when creating one."""
+
+    def read(path: str) -> dict:
+        url = f"{JIRA_API_URL}/rest/api/3/issue/createmeta/{project_key}/issuetypes{path}"
+        resp = requests.get(url, auth=JIRA_AUTH, params={"maxResults": 200}, timeout=15)
+        if not resp.ok:
+            raise CreateError(jira_error(resp))
+        return resp.json()
+
+    types = {t["name"].lower(): t["id"] for t in read("")["issueTypes"]}
+    type_id = types.get(JIRA_IDEA_ISSUE_TYPE.lower())
+    if not type_id:
+        raise CreateError(
+            f"{project_key} has no issue type {JIRA_IDEA_ISSUE_TYPE} that I can create. "
+            f"It has: {', '.join(types) or 'none'}. Set JIRA_IDEA_ISSUE_TYPE to one of them."
+        )
+    return type_id, {f["fieldId"]: f for f in read(f"/{type_id}")["fields"]}
+
+
+def find_by_label(project_key: str, label: str) -> dict | None:
+    resp = requests.get(
+        f"{JIRA_API_URL}/rest/api/3/search/jql",
+        auth=JIRA_AUTH,
+        params={"jql": f'project = "{project_key}" AND labels = "{label}"', "fields": "status", "maxResults": 1},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    return next(iter(resp.json().get("issues", [])), None)
+
+
+def create_feature(project_key: str, brief: dict, description: dict, label: str) -> tuple[str, list[str]]:
+    """Create the ticket for an idea, or finish the one that already has its label.
+
+    Returns the issue key, and notes on anything Jira did not accept.
+    """
+    notes = []
+    existing = find_by_label(project_key, label)
+    if existing:
+        issue_key, status = existing["key"], existing["fields"]["status"]["name"]
+        notes.append(f"{issue_key} was already there from an earlier attempt, so I used it.")
+        # Someone may have moved it on purpose, so leave it where it is
+        if status.lower() != IDEA_STATUS.lower():
+            notes.append(f"It is in {status}, not {IDEA_STATUS}.")
+    else:
+        issue_key = post_feature(project_key, brief, description, label, notes)
+        try:
+            moved = transition_issue(issue_key, IDEA_STATUS)
+        except Exception:
+            log.exception("Could not move %s to %s", issue_key, IDEA_STATUS)
+            moved = False
+        if not moved:
+            notes.append(f"I could not move it to {IDEA_STATUS}. Check its status, because a stage may start on it.")
+
+    for blocker in brief["blocked_by"]:
+        try:
+            link_blocker(issue_key, blocker["key"])
+        except Exception:
+            log.exception("Could not link %s to %s", issue_key, blocker["key"])
+            notes.append(f"I could not add the link 'is blocked by {blocker['key']}'.")
+    return issue_key, notes
+
+
+def post_feature(project_key: str, brief: dict, description: dict, label: str, notes: list[str]) -> str:
+    type_id, accepted = feature_fields(project_key)
+    if "labels" not in accepted:
+        # Without the label, a retry could not find this ticket and would create another
+        raise CreateError(f"add the Labels field to the {JIRA_IDEA_ISSUE_TYPE} create screen in {project_key} first.")
+
+    fields = {
+        "project": {"key": project_key},
+        "issuetype": {"id": type_id},
+        "summary": " ".join(brief["title"].split()),
+        "description": description,
+        "labels": [label, *brief["labels"]],
+    }
+    for name, field_id, value in (
+        ("Priority", "priority", brief["priority"]),
+        ("Component", "components", brief["component"]),
+    ):
+        if not value:
+            continue
+        options = accepted.get(field_id, {}).get("allowedValues", [])
+        match = next((o for o in options if o["name"].lower() == value.strip().lower()), None)
+        if match:
+            fields[field_id] = [{"id": match["id"]}] if field_id == "components" else {"id": match["id"]}
+        else:
+            notes.append(f"{name} '{value}' was left out, because {project_key} does not offer it.")
+
+    try:
+        resp = requests.post(f"{JIRA_API_URL}/rest/api/3/issue", auth=JIRA_AUTH, json={"fields": fields}, timeout=30)
+        if 400 <= resp.status_code < 500:
+            raise CreateError(jira_error(resp))
+        resp.raise_for_status()
+        issue_key = resp.json()["key"]
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        raise CreateUnclear("Jira did not confirm the ticket") from exc
+    log.info("Created %s for %s", issue_key, label)
+    return issue_key
+
+
+def link_blocker(issue_key: str, blocker_key: str):
+    """Jira reads this as: the inward issue blocks the outward one. Repeating it adds nothing."""
+    resp = requests.post(
+        f"{JIRA_API_URL}/rest/api/3/issueLink",
+        auth=JIRA_AUTH,
+        json={"type": {"name": "Blocks"}, "inwardIssue": {"key": blocker_key}, "outwardIssue": {"key": issue_key}},
+        timeout=15,
+    )
+    resp.raise_for_status()
 
 
 def add_label(issue_key: str, label: str):
@@ -1090,15 +1217,18 @@ def require_approver(body, context, ack, next):
         action, value = view.get("callback_id"), view.get("private_metadata")
     data = json.loads(value or "{}")
     phase = f" (Phase {data['phase_id']})" if data.get("phase_id") else ""
-    what = f"{action} by {context.user_id} on {data.get('issue_key')}{phase}"
+    subject = data.get("issue_key") or f"idea {data.get('thread_ts')}"
+    what = f"{action} by {context.user_id} on {subject}{phase}"
 
     if context.user_id in SLACK_APPROVER_IDS:
         log.info("Slack action: %s", what)
         return next()
 
     log.warning("Refused %s", what)
+    # Answer where they clicked: people in the ideas channel may not be in the approvals channel
     app.client.chat_postEphemeral(
-        channel=SLACK_CHANNEL_ID,
+        channel=body.get("channel", {}).get("id") or SLACK_CHANNEL_ID,
+        thread_ts=body.get("message", {}).get("thread_ts"),
         user=context.user_id,
         text=f":lock: Only factory approvers can do that. Your Slack member ID is `{context.user_id}`.",
     )
@@ -1793,9 +1923,75 @@ def poll_loop():
         time.sleep(POLL_INTERVAL)
 
 
+# --- Ideas ---
+def start_ideation() -> Ideation | None:
+    """Connect the ideas channel. It is optional, so a problem here must not stop the factory."""
+    channel_id = os.environ.get("SLACK_IDEAS_CHANNEL_ID", "").strip()
+    if not channel_id:
+        log.warning("Ideation is off because SLACK_IDEAS_CHANNEL_ID is not set")
+        return None
+    
+    # The reply format is installed with the skill, so the two always match
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    schema_file = config_dir / "skills" / "factory-ideate" / "turn.schema.json"
+    ideators = {name.strip() for name in os.environ.get("SLACK_IDEATOR_IDS", "").split(",")} - {""}
+    
+    try:
+        ideation = Ideation(
+            app,
+            channel_id=channel_id,
+            ideator_ids=ideators or SLACK_APPROVER_IDS,
+            project_repos={key: REPOS_DIR / repo for key, repo in JIRA_PROJECT_REPO_MAP.items()},
+            checkouts_dir=WORKTREES_DIR,
+            db_path=DB_PATH,
+            schema=json.loads(schema_file.read_text(encoding="utf-8")),
+            model=os.environ.get("IDEATION_MODEL") or "claude-opus-5-6",
+            run_cli=run_cli,
+            repo_lock=repo_lock,
+            private_dirs=[Path(__file__).resolve().parent, REPOS_DIR.resolve()],
+            jira_url=JIRA_URL,
+            create_feature=create_feature,
+        )
+    
+        ideation.register()
+        ideation.recover()
+    except Exception:
+        log.exception("Ideation is off because it could not start")
+    
+        return None
+    
+    return ideation
+
+
+@app.action("factory_create_idea")
+def handle_create_idea(ack, body):
+    """Create the Jira feature from a brief. It is here so the approver check and its tests cover it."""
+    ack()
+    if ideation:
+        ideation.on_create(body)
+    else:
+        log.warning("Ignored a click on a brief, because ideation is off")
+
+
+def log_listening(ideation: Ideation | None):
+    """Say what is running. Call this only once Slack is connected."""
+    projects = ", ".join(f"{key} ({repo})" for key, repo in JIRA_PROJECT_REPO_MAP.items())
+    log.info("Factory worker is running: projects %s, approvals in Slack channel %s", projects, SLACK_CHANNEL_ID)
+    if ideation:
+        log.info(
+            "Ideation bot is listening: Slack channel %s, model %s, %s allowed to chat",
+            ideation.channel_id, ideation.model, len(ideation.ideator_ids),
+        )
+    else:
+        log.info("Ideation bot is not running; an earlier log line says why")
+
+
 if __name__ == "__main__":
     init_db()
     log.info("Variables not passed to agents: %s", ", ".join(sorted(os.environ.keys() - agent_env().keys())))
     recover_interrupted_runs()
+    ideation = start_ideation()
     threading.Thread(target=poll_loop, daemon=True).start()
-    SocketModeHandler(app, SLACK_APP_TOKEN).start()
+    SocketModeHandler(app, SLACK_APP_TOKEN).connect()
+    log_listening(ideation)
+    threading.Event().wait()  # everything runs in background threads
