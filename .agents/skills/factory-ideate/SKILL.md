@@ -39,7 +39,9 @@ Every turn returns three fields:
 
 ### Asking questions
 
-- Have at most 5 questions open at once, including repeated ones. Fewer is better: ask only what would change the direction or the brief.
+- Have at most 3 questions open at once, including repeated ones. Fewer is better: ask only what would change the direction or the brief.
+- Ask the most important first and hold the rest for later turns. For smaller points, choose a sensible default and list it when you restate the idea in step 4.
+- Ask one thing per question. Do not join several with "and" to fit the limit.
 - Ask together only questions that can be answered independently. If one depends on another's answer, hold it for a later turn.
 - Give each a `guess`: the answer you expect and, briefly, why. People correct a wrong guess faster than they answer from nothing.
 - Number from 1 and never reuse a number in this thread. New questions continue from the highest number used so far.

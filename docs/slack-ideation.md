@@ -55,7 +55,7 @@ The last check matters most. Permission rules in the server user's own `~/.claud
 
 - Start with a new message: `@Factory what if we ...`. Mentioning the bot inside an existing thread does not start an idea.
 - Reply in the thread as normal. Number your answers, or say "yes" to accept every guess.
-- If several projects are mapped, include the project key in capitals, such as `FAC`, or the bot will ask.
+- If several projects are mapped, name the project in your idea, such as `briefly-ai`, `Briefly AI` or its Jira key in capitals. If it is unclear, the bot asks and lists the names. Its first reply says which project it is using.
 - Edited messages and attachments are not read. Send a new reply instead.
 - If the bot reports an error, reply to try again. Your earlier message is not lost.
 - Claude Code deletes old sessions, after 30 days by default. After that, start a new thread.

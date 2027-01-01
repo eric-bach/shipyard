@@ -14,7 +14,7 @@
     },
     "questions": {
       "type": "array",
-      "maxItems": 5,
+      "maxItems": 3,
       "description": "Every question still open, including unanswered ones under their original number.",
       "items": {
         "type": "object",

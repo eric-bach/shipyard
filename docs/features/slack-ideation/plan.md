@@ -21,7 +21,7 @@ These points were confirmed in review:
 | # | Decision | Where it matters |
 |---|---|---|
 | A1 | A named list of people can chat (`SLACK_IDEATOR_IDS`, defaulting to the approvers). Only approvers can create tickets. | Phases 2, 3 |
-| A2 | There is one `#ideas` channel. With one mapped project the bot uses it; with several, the first message must name the project key, or the bot asks for it. | Phase 2 |
+| A2 | There is one `#ideas` channel. With one mapped project the bot uses it; with several, it works out the project from the repo name or Jira key in the message, or asks and lists the repo names. | Phase 2 |
 | A3 | The Jira project has a `Feature` issue type, configurable with `JIRA_IDEA_ISSUE_TYPE`. | Phase 3 |
 | A4 | New issues start in Backlog, or in a status with no stage file that can move to Backlog. | Phase 3 |
 
@@ -54,7 +54,7 @@ Tasks and acceptance criteria are checked off as they are completed. A criterion
 **User Story:** As a product owner, I want Claude to question and sharpen a rough idea, so that I get a clear brief before any ticket exists.
 
 **Acceptance Criteria**
-- [x] AC1.1: A reply can ask up to 5 numbered questions, each with a best guess at the answer, and is short enough to read easily in Slack. A question that depends on another answer waits for a later reply.
+- [x] AC1.1: A reply can ask up to 3 numbered questions, each with a best guess at the answer, and is short enough to read easily in Slack. A question that depends on another answer waits for a later reply.
 - [x] AC1.2: The skill confirms intent, compares 2–3 directions, names the riskiest assumptions and recommends one direction.
 - [x] AC1.3: `brief` stays null until the user explicitly agrees with the restated intent and direction, or asks for the brief as it stands. In that case, unresolved points go under open questions.
 - [x] AC1.4: The brief has a title, priority, component, labels, blocking issues, Background & Problem Statement, Objective, In Scope (grouped by area), Out of Scope, Dependencies & Prerequisites and Success Criteria. Assumptions & Open Questions is added only when there are some. The detail matches the size of the idea.

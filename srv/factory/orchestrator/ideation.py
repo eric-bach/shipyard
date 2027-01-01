@@ -314,15 +314,20 @@ class Ideation:
             project_key = thread["project_key"] or self._find_project(messages)
             if not project_key:
                 self._update_thread(thread_ts, state="needs_project")
-                keys = ", ".join(f"`{key}`" for key in sorted(self.project_repos))
-                self._post(thread_ts, f"Which project is this for? Reply with one of: {keys}")
+                names = "\n".join(f"• {name}" for name in sorted(map(self._project_name, self.project_repos)))
+                self._post(thread_ts, f"Which project is this for? Reply with its name:\n{names}")
                 return
             self._update_thread(thread_ts, project_key=project_key, state="open")
 
             with self._slots:
                 turn = self._run_turn(thread_ts, project_key, thread["session_id"], messages)
 
-            self._post(thread_ts, reply_text(turn))
+            text = reply_text(turn)
+            if not thread["session_id"] and len(self.project_repos) > 1:
+                # The project may have been worked out from the message, so make a wrong guess easy to spot
+                name = self._project_name(project_key)
+                text = f"_Project: *{name}*. If that's wrong, start a new thread and name the right one._\n\n{text}"
+            self._post(thread_ts, text)
             if turn["brief"]:
                 self._query(
                     "UPDATE idea_threads SET brief = ?, brief_version = brief_version + 1 WHERE thread_ts = ?",
@@ -347,12 +352,38 @@ class Ideation:
         if len(self.project_repos) == 1:
             return next(iter(self.project_repos))
         for message in reversed(messages):
-            # Match capitals only, because keys can be ordinary words. A one-word reply is clear enough.
-            text = message["text"] if len(message["text"].split()) > 1 else message["text"].upper()
-            named = [key for key in self.project_repos if re.search(rf"\b{re.escape(key)}\b", text)]
-            if len(named) == 1:
-                return named[0]
+            for named in (self._named_by_key(message["text"]), self._named_by_repo(message["text"])):
+                if len(named) == 1:
+                    return named[0]
         return None
+
+    def _named_by_key(self, text: str) -> list[str]:
+        # Match capitals only, because keys can be ordinary words. A one-word reply is clear enough.
+        if len(text.split()) == 1:
+            text = text.upper()
+        return [key for key in self.project_repos if re.search(rf"\b{re.escape(key)}\b", text)]
+
+    def _named_by_repo(self, text: str) -> list[str]:
+        """Match repo names, however they are written: `briefly-ai`, `Briefly AI` or `briefly_ai`."""
+
+        def words(value: str) -> str:
+            return " ".join(re.findall(r"[a-z0-9]+", value.lower()))
+
+        said = words(text)
+        names = {key: words(repo.name) for key, repo in self.project_repos.items()}
+        found = {key: name for key, name in names.items() if f" {name} " in f" {said} "}
+        # "briefly ai" also contains "briefly", so keep only the most specific names
+        found = {k: n for k, n in found.items() if not any(n != other and n in other for other in found.values())}
+        if not found and len(text.split()) == 1 and len(said) >= 3:
+            # A short answer such as "briefly" is enough if only one name contains it
+            found = {key: name for key, name in names.items() if said in name}
+        return list(found)
+
+    def _project_name(self, key: str) -> str:
+        """The repo name, which people know better than the Jira key."""
+        name = self.project_repos[key].name
+        shared = [repo.name for repo in self.project_repos.values()].count(name) > 1
+        return f"{name} ({key})" if shared else name
 
     def ensure_checkout(self, repo_path: Path, refresh: bool) -> Path:
         """A checkout of origin/main for reading. Unlike a stage's worktree, it gets no .env files."""

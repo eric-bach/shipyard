@@ -294,28 +294,68 @@ def test_the_message_shows_progress(ideas):
 
 # --- Choosing a project ---
 @pytest.fixture
-def two_projects(ideas, tmp_path):
-    return ideas(project_repos={"FAC": tmp_path / "one", "WEB": tmp_path / "two"})
+def projects(ideas, tmp_path):
+    repos = {"BRF": "briefly-ai", "FAC": "factory-sandbox", "WEB": "website", "SHP": "shipyard"}
+    return ideas(project_repos={key: tmp_path / name for key, name in repos.items()})
 
 
-def test_project_named_in_the_idea(two_projects):
-    send(two_projects, "1.0", "WEB: a dark mode")
-    assert two_projects.ensure_checkout.call_args.args[0].name == "two"
+def chosen(it):
+    return it.ensure_checkout.call_args.args[0].name
 
 
-@pytest.mark.parametrize("idea", ["a web page", "for FAC or WEB"])
-def test_unclear_project_is_asked_for(two_projects, idea):
-    send(two_projects, "1.0", idea)
-    two_projects.run_cli.assert_not_called()
-    assert "`FAC`, `WEB`" in posts(two_projects)[0]
+@pytest.mark.parametrize(
+    "idea, repo",
+    [
+        ("Follow-up chat for the briefly-ai app (BRF)", "briefly-ai"),
+        ("Follow-up chat for the briefly-ai app", "briefly-ai"),
+        ("Briefly AI: follow-up chat", "briefly-ai"),
+        ("add chat to briefly_ai.", "briefly-ai"),
+        ("WEB: a dark mode", "website"),
+        ("Make BRF look like the website", "briefly-ai"),  # a key is the clearest signal
+    ],
+)
+def test_project_is_worked_out_from_the_idea(projects, idea, repo):
+    send(projects, "1.0", idea)
+    assert chosen(projects) == repo
+    (reply,) = posts(projects)
+    assert reply.startswith(f"_Project: *{repo}*.")
 
-    two_projects.recover()  # a restart does not ask again
-    settle(two_projects)
-    assert len(posts(two_projects)) == 1
+    send(projects, "2.0", "and more", thread="1.0")
+    assert posts(projects)[1] == "Hello"  # said once
 
-    send(two_projects, "2.0", "web", thread="1.0")
-    assert two_projects.ensure_checkout.call_args.args[0].name == "two"
-    assert commands(two_projects)[0][2].startswith(f"/factory-ideate {idea}")
+
+@pytest.mark.parametrize("idea", ["a web page", "for shipyard or briefly-ai", "FAC or WEB", "something brief"])
+@pytest.mark.parametrize("answer", ["briefly-ai", "Briefly", "the briefly ai one", "brf"])
+def test_unclear_project_is_asked_for_by_name(projects, idea, answer):
+    send(projects, "1.0", idea)
+    projects.run_cli.assert_not_called()
+    assert posts(projects) == [
+        "Which project is this for? Reply with its name:\n• briefly-ai\n• factory-sandbox\n• shipyard\n• website"
+    ]
+
+    projects.recover()  # a restart does not ask again
+    settle(projects)
+    assert len(posts(projects)) == 1
+
+    send(projects, "2.0", answer, thread="1.0")
+    assert chosen(projects) == "briefly-ai"
+    assert commands(projects)[0][2].startswith(f"/factory-ideate {idea}")
+
+
+def test_similar_project_names(ideas, tmp_path):
+    it = ideas(project_repos={"A": tmp_path / "briefly", "B": tmp_path / "briefly-ai"})
+    send(it, "1.0", "for briefly-ai please")
+    assert chosen(it) == "briefly-ai"
+    send(it, "2.0", "for briefly please")
+    assert chosen(it) == "briefly"
+
+
+def test_projects_sharing_a_repo_show_their_keys(ideas, tmp_path):
+    it = ideas(project_repos={"ONE": tmp_path / "app", "TWO": tmp_path / "app"})
+    send(it, "1.0", "for the app")
+    assert "• app (ONE)\n• app (TWO)" in posts(it)[0]
+    send(it, "2.0", "TWO", thread="1.0")
+    assert it.thread("1.0")["project_key"] == "TWO"
 
 
 # --- What the agent may do ---
