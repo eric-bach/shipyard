@@ -57,6 +57,8 @@ SLACK_APPROVER_IDS = parse_approver_ids(os.environ.get("SLACK_APPROVER_IDS"))
 
 SUPPORTED_HARNESSES = ("claude", "agy")
 DEFAULT_TIMEOUT = "10m"
+# How often a phase goes back to Build on its own before a human is asked
+MAX_REVIEW_FIXES = 2
 DEFAULT_TOOLS = "Bash,Read,Write,Edit,WebSearch,WebFetch,mcp__mcp-atlassian__*"
 
 REPOS_DIR = Path(os.environ["FACTORY_REPOS_DIR"])
@@ -285,11 +287,15 @@ def save_feedback(issue_key: str, status: str, phase_id: int | None, source: str
         )
 
 
-def resolve_feedback(issue_key: str, status: str, phase_id: int | None):
+def resolve_feedback(issue_key: str, status: str, phase_id: int | None, source: str | None = None):
+    """Mark feedback as handled: all of it, or only what came from one source."""
     with db_lock, sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "UPDATE feedback SET resolved = 1 WHERE issue_key = ? AND status = ? AND phase_id IS ?",
-            (issue_key, status, phase_id),
+            """
+            UPDATE feedback SET resolved = 1
+            WHERE issue_key = ? AND status = ? AND phase_id IS ? AND (? IS NULL OR source = ?)
+            """,
+            (issue_key, status, phase_id, source, source),
         )
 
 
@@ -1033,6 +1039,22 @@ def run_stage(stage: dict, skill_args: str, cwd: Path) -> StageResult:
     return result
 
 
+def run_review(stage: dict, skill_args: str, wt_path: Path) -> tuple[StageResult, bool]:
+    """Run a review that must leave the code alone. Returns its result, and whether it found problems."""
+    before = worktree_state(wt_path)
+    result = run_stage(stage, skill_args, wt_path)
+    problem = undo_review_changes(wt_path, before)
+    if problem:
+        reason = f"{result.reason}; {problem}" if result.reason else problem
+        return StageResult(False, result.text, reason), False
+    if not result.ok:
+        return result, False
+    try:
+        return result, is_flagged(result.text)
+    except ValueError as exc:
+        return StageResult(False, result.text, str(exc)), False
+
+
 # --- Slack Notifications ---
 def post_failure(issue_key: str, status: str, result: StageResult, phase_id: int | None = None):
     """Report a failed stage or phase, with a Retry button."""
@@ -1058,6 +1080,17 @@ def post_with_button(text: str, label: str, action_id: str, value: str):
             {"type": "actions", "elements": [button]},
         ],
     )
+
+
+def confirm_despite_findings(action: str) -> dict:
+    """Ask before an approval that ignores the review's findings."""
+    return {
+        "title": {"type": "plain_text", "text": f"{action} despite the findings?"},
+        "text": {"type": "plain_text", "text": "The review found problems that have not been fixed."},
+        "confirm": {"type": "plain_text", "text": f"{action} anyway"},
+        "deny": {"type": "plain_text", "text": "Cancel"},
+        "style": "danger",
+    }
 
 
 def post_review_card(
@@ -1097,13 +1130,7 @@ def post_review_card(
                 "Merge anyway",
                 "factory_approve",
                 style="danger",
-                confirm={
-                    "title": {"type": "plain_text", "text": "Merge despite the findings?"},
-                    "text": {"type": "plain_text", "text": "The review found problems that have not been fixed."},
-                    "confirm": {"type": "plain_text", "text": "Merge anyway"},
-                    "deny": {"type": "plain_text", "text": "Cancel"},
-                    "style": "danger",
-                },
+                confirm=confirm_despite_findings("Merge"),
             ),
         ]
     else:
@@ -1141,7 +1168,10 @@ def post_phase_review_card(
     total_phases: int,
     pr_number: int | None,
     output: str,
+    review: tuple[StageResult, bool] | None = None,
+    fixes: int = 0,
 ):
+    """Ask a human to approve the phase. `review` is run_review()'s result, or None without a Review stage."""
     phase_id = phase["phase_id"]
     is_final = phase_id == total_phases
     issue_url = f"{JIRA_URL}/browse/{issue_key}"
@@ -1160,10 +1190,37 @@ def post_phase_review_card(
         "target": stage["next_status"],
     })
 
+    headline = "ready for review"
+    approve = {
+        "type": "button",
+        "text": {"type": "plain_text", "text": btn_text},
+        "style": "primary",
+        "action_id": "factory_approve",
+        "value": payload,
+    }
+    review_blocks = []
+    if review:
+        result, flagged = review
+        if flagged:
+            headline = "review found problems"
+            verdict = ":warning: *Review found problems*"
+            approve["text"]["text"] = "Approve anyway"
+            approve["style"] = "danger"
+            approve["confirm"] = confirm_despite_findings("Approve")
+        elif result.ok:
+            headline = "review passed"
+            verdict = ":white_check_mark: *Review passed*"
+        else:
+            headline = "not reviewed"
+            verdict = f":grey_question: *Not reviewed:* {result.reason[:500]}"
+        verdict += f"\n*Automatic fixes:* {fixes}"
+        text = f"{verdict}\n\n```{result.text[:2200]}```" if result.text else verdict
+        review_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
+
     pr_label = f"PR #{pr_number}" if pr_number else phase["branch"]
     app.client.chat_postMessage(
         channel=SLACK_CHANNEL_ID,
-        text=f"{issue_key} Phase {phase_id}/{total_phases}: {phase['title']} — ready for review",
+        text=f"{issue_key} Phase {phase_id}/{total_phases}: {phase['title']} — {headline}",
         blocks=[
             {
                 "type": "section",
@@ -1177,16 +1234,11 @@ def post_phase_review_card(
                     ),
                 },
             },
+            *review_blocks,
             {
                 "type": "actions",
                 "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": btn_text},
-                        "style": "primary",
-                        "action_id": "factory_approve",
-                        "value": payload,
-                    },
+                    approve,
                     {
                         "type": "button",
                         "text": {"type": "plain_text", "text": "Reject"},
@@ -1713,6 +1765,23 @@ def fail_phase(issue_key: str, status: str, phase_id: int, result: StageResult, 
     post_failure(issue_key, status, result, phase_id)
 
 
+def review_phase(
+    stage: dict, issue_key: str, phase_id: int, repo_name: str, wt_path: Path
+) -> tuple[StageResult, bool] | None:
+    """Review a built phase with the stage that follows Build. Returns None if the repo has no such stage.
+
+    Never raises: a broken review must not lose a finished build.
+    """
+    try:
+        review_stage = load_stage_config(REPOS_DIR / repo_name, stage.get("next_status", ""))
+        if not review_stage or str(review_stage.get("skill", "")).lstrip("/") != "factory-review":
+            return None
+        return run_review(review_stage, f"{issue_key} --phase {phase_id}", wt_path)
+    except Exception as exc:
+        log.exception("Could not review %s Phase %s", issue_key, phase_id)
+        return StageResult(False, "", f"orchestrator error: `{exc}`"), False
+
+
 def run_phase_build(
     issue_key: str,
     summary: str,
@@ -1732,9 +1801,13 @@ def run_phase_build(
     try:
         with lock:
             checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
-        skill_input = with_feedback(f"{issue_key} --phase {phase_id}", issue_key, status, phase_id)
-        result = run_stage(stage, skill_input, wt_path)
-        if result.ok:
+        fixes = 0
+        while True:
+            skill_input = with_feedback(f"{issue_key} --phase {phase_id}", issue_key, status, phase_id)
+            result = run_stage(stage, skill_input, wt_path)
+            if not result.ok:
+                fail_phase(issue_key, status, phase_id, result)
+                return
             pr_number = get_pr_number(phase["branch"], wt_path)
             if not pr_number:
                 fail_phase(issue_key, status, phase_id, StageResult(False, result.text, "no PR was opened"))
@@ -1747,23 +1820,40 @@ def run_phase_build(
                 fail_phase(issue_key, status, phase_id, StageResult(False, result.text, str(exc)), pr_number)
                 return
 
-            update_phase(issue_key, phase_id, "awaiting_review", pr_number=pr_number)
+            # Still "running", so a restart during the review offers Retry
+            update_phase(issue_key, phase_id, "running", pr_number=pr_number)
             link_pr_stack(issue_key, wt_path)
             move_subtask(phase.get("subtask_key"), stage.get("next_status"))
 
-            post_phase_review_card(
-                issue_key=issue_key,
-                summary=summary,
-                status=status,
-                stage=stage,
-                repo_name=repo_name,
-                phase=phase,
-                total_phases=total_phases,
-                pr_number=pr_number,
-                output=result.text,
-            )
-        else:
-            fail_phase(issue_key, status, phase_id, result)
+            review = review_phase(stage, issue_key, phase_id, repo_name, wt_path)
+            flagged = False
+            if review and review[0].ok:
+                flagged = review[1]
+                # Replace the last review's findings. Its own source keeps human feedback apart.
+                source = f"{stage['next_status']} (automatic)"
+                resolve_feedback(issue_key, status, phase_id, source)
+                if flagged:
+                    save_feedback(issue_key, status, phase_id, source, review[0].text)
+            if not flagged or fixes >= MAX_REVIEW_FIXES:
+                break
+            fixes += 1
+            log.info("%s Phase %s: review found problems, starting fix %s/%s", issue_key, phase_id, fixes, MAX_REVIEW_FIXES)
+            move_subtask(phase.get("subtask_key"), status)
+
+        update_phase(issue_key, phase_id, "awaiting_review")
+        post_phase_review_card(
+            issue_key=issue_key,
+            summary=summary,
+            status=status,
+            stage=stage,
+            repo_name=repo_name,
+            phase=phase,
+            total_phases=total_phases,
+            pr_number=pr_number,
+            output=result.text,
+            review=review,
+            fixes=fixes,
+        )
     except Exception as exc:
         log.exception("Error processing %s Phase %s", issue_key, phase_id)
         fail_phase(issue_key, status, phase_id, StageResult(False, "", f"orchestrator error: `{exc}`"))
@@ -1840,18 +1930,15 @@ def process_issue(issue: dict):
             if phases:
                 subprocess.run(["git", "checkout", phases[-1]["branch"]], cwd=wt_path, check=True)
 
-        before = worktree_state(wt_path) if is_review else None
-        result = run_stage(stage, with_feedback(issue_key, issue_key, status, None), wt_path)
-        if before:
-            problem = undo_review_changes(wt_path, before)
-            if problem:
-                reason = f"{result.reason}; {problem}" if result.reason else problem
-                result = StageResult(False, result.text, reason)
+        skill_input = with_feedback(issue_key, issue_key, status, None)
         flagged = False
+        if is_review:
+            result, flagged = run_review(stage, skill_input, wt_path)
+        else:
+            result = run_stage(stage, skill_input, wt_path)
         if result.ok:
             try:
                 check_artifacts(skill, wt_path, issue_key)
-                flagged = is_review and is_flagged(result.text)
             except ValueError as exc:
                 result = StageResult(False, result.text, str(exc))
         if result.ok:
