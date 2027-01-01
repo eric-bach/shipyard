@@ -53,6 +53,8 @@ SLACK_APPROVER_IDS = parse_approver_ids(os.environ.get("SLACK_APPROVER_IDS"))
 
 SUPPORTED_HARNESSES = ("claude", "agy")
 DEFAULT_TIMEOUT = "10m"
+# How often a phase goes back to Build on its own before a human is asked
+MAX_REVIEW_FIXES = 2
 DEFAULT_TOOLS = "Bash,Read,Write,Edit,WebSearch,WebFetch,mcp__mcp-atlassian__*"
 
 REPOS_DIR = Path(os.environ["FACTORY_REPOS_DIR"])
@@ -280,11 +282,15 @@ def save_feedback(issue_key: str, status: str, phase_id: int | None, source: str
         )
 
 
-def resolve_feedback(issue_key: str, status: str, phase_id: int | None):
+def resolve_feedback(issue_key: str, status: str, phase_id: int | None, source: str | None = None):
+    """Mark feedback as handled: all of it, or only what came from one source."""
     with db_lock, sqlite3.connect(DB_PATH) as conn:
         conn.execute(
-            "UPDATE feedback SET resolved = 1 WHERE issue_key = ? AND status = ? AND phase_id IS ?",
-            (issue_key, status, phase_id),
+            """
+            UPDATE feedback SET resolved = 1
+            WHERE issue_key = ? AND status = ? AND phase_id IS ? AND (? IS NULL OR source = ?)
+            """,
+            (issue_key, status, phase_id, source, source),
         )
 
 
@@ -1036,6 +1042,7 @@ def post_phase_review_card(
     pr_number: int | None,
     output: str,
     review: tuple[StageResult, bool] | None = None,
+    fixes: int = 0,
 ):
     """Ask a human to approve the phase. `review` is run_review()'s result, or None without a Review stage."""
     phase_id = phase["phase_id"]
@@ -1079,6 +1086,7 @@ def post_phase_review_card(
         else:
             headline = "not reviewed"
             verdict = f":grey_question: *Not reviewed:* {result.reason[:500]}"
+        verdict += f"\n*Automatic fixes:* {fixes}"
         text = f"{verdict}\n\n```{result.text[:2200]}```" if result.text else verdict
         review_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]
 
@@ -1663,9 +1671,13 @@ def run_phase_build(
     try:
         with lock:
             checkout_phase_branch(wt_path, issue_key, phase_id, phase["branch"], phase["base_branch"])
-        skill_input = with_feedback(f"{issue_key} --phase {phase_id}", issue_key, status, phase_id)
-        result = run_stage(stage, skill_input, wt_path)
-        if result.ok:
+        fixes = 0
+        while True:
+            skill_input = with_feedback(f"{issue_key} --phase {phase_id}", issue_key, status, phase_id)
+            result = run_stage(stage, skill_input, wt_path)
+            if not result.ok:
+                fail_phase(issue_key, status, phase_id, result)
+                return
             pr_number = get_pr_number(phase["branch"], wt_path)
             if not pr_number:
                 fail_phase(issue_key, status, phase_id, StageResult(False, result.text, "no PR was opened"))
@@ -1682,23 +1694,36 @@ def run_phase_build(
             update_phase(issue_key, phase_id, "running", pr_number=pr_number)
             link_pr_stack(issue_key, wt_path)
             move_subtask(phase.get("subtask_key"), stage.get("next_status"))
-            review = review_phase(stage, issue_key, phase_id, repo_name, wt_path)
-            update_phase(issue_key, phase_id, "awaiting_review")
 
-            post_phase_review_card(
-                issue_key=issue_key,
-                summary=summary,
-                status=status,
-                stage=stage,
-                repo_name=repo_name,
-                phase=phase,
-                total_phases=total_phases,
-                pr_number=pr_number,
-                output=result.text,
-                review=review,
-            )
-        else:
-            fail_phase(issue_key, status, phase_id, result)
+            review = review_phase(stage, issue_key, phase_id, repo_name, wt_path)
+            flagged = False
+            if review and review[0].ok:
+                flagged = review[1]
+                # Replace the last review's findings. Its own source keeps human feedback apart.
+                source = f"{stage['next_status']} (automatic)"
+                resolve_feedback(issue_key, status, phase_id, source)
+                if flagged:
+                    save_feedback(issue_key, status, phase_id, source, review[0].text)
+            if not flagged or fixes >= MAX_REVIEW_FIXES:
+                break
+            fixes += 1
+            log.info("%s Phase %s: review found problems, starting fix %s/%s", issue_key, phase_id, fixes, MAX_REVIEW_FIXES)
+            move_subtask(phase.get("subtask_key"), status)
+
+        update_phase(issue_key, phase_id, "awaiting_review")
+        post_phase_review_card(
+            issue_key=issue_key,
+            summary=summary,
+            status=status,
+            stage=stage,
+            repo_name=repo_name,
+            phase=phase,
+            total_phases=total_phases,
+            pr_number=pr_number,
+            output=result.text,
+            review=review,
+            fixes=fixes,
+        )
     except Exception as exc:
         log.exception("Error processing %s Phase %s", issue_key, phase_id)
         fail_phase(issue_key, status, phase_id, StageResult(False, "", f"orchestrator error: `{exc}`"))

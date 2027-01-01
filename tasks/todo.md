@@ -63,7 +63,7 @@ Background, decisions and risks are in [plan.md](plan.md).
 
 ### [x] Task 3: Review each phase before the Slack card
 
-**Status:** written and tested, waiting for your review.
+**Status:** done, committed in `c79395a`.
 
 **Description:** After a successful build, run the Review stage on that phase, then post the card with the verdict. Nothing is sent back to Build yet. Move the review steps that `process_issue()` already has (worktree check, run, undo changes, read verdict) into one helper that both paths use.
 
@@ -81,36 +81,42 @@ Background, decisions and risks are in [plan.md](plan.md).
 **Files:** `srv/factory/orchestrator/worker.py`, `srv/factory/orchestrator/tests/test_phase_review.py`
 **Scope:** S
 
-### [ ] Task 4: Send blocking findings back to Build
+### [x] Task 4: Send blocking findings back to Build
+
+**Status:** written and tested, waiting for your review.
 
 **Description:** If the phase review is flagged, save its findings as feedback and run Build again, then review again. Stop on a pass, or after `MAX_REVIEW_FIXES = 2`.
 
 **Acceptance criteria:**
-- [ ] A flagged review re-runs Build with the findings under `Source: Review`. After 2 fixes the card is posted even if problems remain, and it always shows how many fixes were made.
-- [ ] `resolve_feedback()` can clear one source only. A new review replaces older review findings, and human feedback stays until the phase is approved.
-- [ ] Rejecting a flagged card sends Build the remaining findings and the human's comments. The fix count then starts again.
-- [ ] If a fix build fails, the phase fails with a Retry button as today, and Retry still sends the findings.
+- [x] A flagged review re-runs Build with the findings under `Source: Review (automatic)`, so they stay apart from a human's comment at the final review. After 2 fixes the card is posted even if problems remain, and it always shows how many fixes were made.
+- [x] `resolve_feedback()` can clear one source only. A new review replaces older review findings, and human feedback stays until the phase is approved.
+- [x] Rejecting a flagged card sends Build the remaining findings and the human's comments. The fix count then starts again.
+- [x] If a fix build fails, the phase fails with a Retry button as today, and Retry still sends the findings.
 
 **Verification:**
-- [ ] Tests cover: pass first time, pass after 1 fix, still flagged after 2, human feedback kept across a loop, reject after a flagged review, and a fix build that fails.
-- [ ] `uv run pytest` passes.
+- [x] Tests cover: pass first time, pass after 1 fix, still flagged after 2, human feedback kept across a loop, reject after a flagged review, and a fix build that fails.
+- [x] `uv run pytest` passes.
 
 **Dependencies:** Task 3
-**Files:** `srv/factory/orchestrator/worker.py`, `srv/factory/orchestrator/tests/test_phase_review.py`, `srv/factory/orchestrator/tests/test_feedback.py`
+**Files:** `srv/factory/orchestrator/worker.py`, `srv/factory/orchestrator/tests/test_phase_review.py`
 **Scope:** M
 
-### [ ] Task 5: Make `factory-build` smaller
+### [x] Task 5: Make `factory-build` smaller
+
+**Status:** written, waiting for your review. Not yet tried with a real agent.
 
 **Description:** Remove the review work that the Review stage now does, and say how to handle its findings.
 
 **Acceptance criteria:**
-- [ ] The self-review pass in Step 4 is reduced to confirming each acceptance criterion is met and tested. The simplicity scan and the separate "Refine and simplify" commit are gone.
-- [ ] For a `Spec gap:` finding, Build applies the safest fix and records it under `## Deviations`, instead of stopping with `PLAN_INVALID`.
-- [ ] If Build can show that a review finding is wrong, it leaves the code alone and explains why in a PR comment. That counts as handled. This does not apply to human feedback, which stays mandatory.
+- [x] The self-review pass in Step 4 is reduced to confirming each acceptance criterion is met and tested. The simplicity scan and the separate "Refine and simplify" commit are gone.
+- [x] For a `Spec gap:` finding, Build applies the safest fix and records it under `## Deviations`, instead of stopping with `PLAN_INVALID`.
+- [x] If Build can show that a review finding is wrong, it leaves the code alone and explains why in a PR comment. That counts as handled. This does not apply to human feedback, which stays mandatory.
+- [x] From a factory review, Build fixes only `Critical` and `Required` findings. `Optional` and `Nit` findings wait for the human, whose feedback can ask for them.
+- [x] Each fix is its own commit, so it can be reviewed separately.
 
 **Verification:**
-- [ ] The file is shorter than before, and no step refers to the removed pass.
-- [ ] The feedback, guardrail and status-line rules agree with each other for both human and review feedback.
+- [x] No step refers to the removed pass. The file is not shorter: the new feedback rules added slightly more than the self-review pass took out (1,544 to 1,590 words).
+- [x] The feedback, guardrail and status-line rules agree with each other for both human and review feedback.
 
 **Dependencies:** Task 1 (uses its `Spec gap:` label)
 **Files:** `.agents/skills/factory-build/SKILL.md`

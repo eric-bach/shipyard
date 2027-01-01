@@ -22,9 +22,10 @@ Build phase N --> Review phase N --pass--> Human approves --> Build phase N+1
 4. **Reuse the Review stage's own config.** The worker loads the stage named by Build's `next_status`, so the model, limits and blocked tools come from each repo's `review.md`. A repo without a Review stage behaves as it does today.
 5. **One skill, two scopes.** `/factory-review KEY --phase N` reviews one PR against its base. `/factory-review KEY` still reviews the whole stack. The new skill therefore works with the old worker, so it can be installed first.
 6. **A broken review never loses a finished build.** If the review crashes, times out, gives no clear verdict or changes the code, the human still gets the card, marked "Not reviewed" with the reason.
-7. **Automatic findings never clear human feedback.** Each new review replaces the previous review's findings only. Today `resolve_feedback()` would clear both.
+7. **Automatic findings never clear human feedback.** Each new review replaces the previous review's findings only. They are saved as `Review (automatic)`, because a human's comment at the final review is already saved as `Review`.
 8. **Each review comment states its scope.** Phase and whole-stack reviews can land on the same top PR. Without a scope line, the final review would take the latest phase review as its own earlier review and lose track of its unresolved findings.
 9. **Spec gaps are fixed, then shown.** Half of PEC-4's correctness bugs came from the spec or plan. Review may question them. Build applies the safest fix and records it under `## Deviations`, and the human sees it before approving.
+10. **Optional findings wait for the human.** Build fixes only `Critical` and `Required` findings on its own, with one commit per fix. The human can ask for any `Optional` or `Nit` when rejecting a phase.
 
 ## Dependency graph
 
