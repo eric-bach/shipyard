@@ -54,6 +54,7 @@ def build_input(worker):
         ("VERDICT: PASS\n- Nit: name", False),
         ("**VERDICT: FLAGGED**\n- Critical: bug", True),
         ("Review complete.\n\n## VERDICT: PASS", False),
+        ("VERDICT: FLAGGED\nScope: Phase 2\n\n- Required: missing test", True),
         ("VERDICT: FLAGGED\n- Earlier review said `VERDICT: PASS` but the bug is still there", True),
     ],
 )
