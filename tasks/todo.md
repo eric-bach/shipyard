@@ -33,7 +33,7 @@ Background, decisions and risks are in [plan.md](plan.md).
 **Files:** `.agents/skills/factory-review/SKILL.md`, `srv/factory/orchestrator/tests/test_review.py`
 **Scope:** S
 
-### [ ] Task 2: Replay it on the known PEC-4 bugs
+### [x] Task 2: Replay it on the known PEC-4 bugs
 
 **Status:** all 8 runs done. The pass bar was missed on 1 of 3 bugs: code 2110 was never reported as blocking. Results are in `plan.md`.
 
@@ -54,26 +54,28 @@ Background, decisions and risks are in [plan.md](plan.md).
 **Scope:** S, 8 Opus runs
 
 ### Checkpoint A: go or no-go
-- [ ] You have reviewed the skill and the replay results.
-- [ ] If the bar is missed, adjust the skill and replay, at most twice. If it still misses, stop: the loop would only add cost.
+- [x] You have reviewed the skill and the replay results.
+- [x] **Decision (2026-12-31): go.** The bar was missed only on code 2110, and that miss is accepted for now, without adjusting the skill or replaying.
 
 ---
 
 ## B. Build the loop
 
-### [ ] Task 3: Review each phase before the Slack card
+### [x] Task 3: Review each phase before the Slack card
+
+**Status:** written and tested, waiting for your review.
 
 **Description:** After a successful build, run the Review stage on that phase, then post the card with the verdict. Nothing is sent back to Build yet. Move the review steps that `process_issue()` already has (worktree check, run, undo changes, read verdict) into one helper that both paths use.
 
 **Acceptance criteria:**
-- [ ] The review runs as `KEY --phase N` with the config of the stage named by Build's `next_status`. The phase stays `running`, and its PR number is saved before the review starts.
-- [ ] The card shows one of: review passed, review found problems, or not reviewed with the reason. It includes the review text and fits Slack's 3,000-character block limit. With problems, approving needs confirmation, as on the final review card.
-- [ ] A crash, timeout, missing verdict or changed code in the review still leads to the card, never to a failed phase.
-- [ ] Without a Review stage, the card and behavior are the same as today.
+- [x] The review runs as `KEY --phase N` with the config of the stage named by Build's `next_status`. The phase stays `running`, and its PR number is saved before the review starts.
+- [x] The card shows one of: review passed, review found problems, or not reviewed with the reason. It includes the review text and fits Slack's 3,000-character block limit. With problems, approving needs confirmation, as on the final review card.
+- [x] A crash, timeout, missing verdict or changed code in the review still leads to the card, never to a failed phase.
+- [x] Without a Review stage, the card and behavior are the same as today.
 
 **Verification:**
-- [ ] New `tests/test_phase_review.py` covers each outcome above, plus a restart during the review leading to Retry.
-- [ ] `uv run pytest` passes, with the existing review tests unchanged.
+- [x] New `tests/test_phase_review.py` covers each outcome above, plus a restart during the review leading to Retry.
+- [x] `uv run pytest` passes, with the existing review tests unchanged.
 
 **Dependencies:** Checkpoint A
 **Files:** `srv/factory/orchestrator/worker.py`, `srv/factory/orchestrator/tests/test_phase_review.py`
